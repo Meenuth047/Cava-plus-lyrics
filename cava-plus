@@ -1091,7 +1091,8 @@ def mode_heart(g, vals, peaks, pal, st):
         cv.line(px, py, px + ux * v * L, py + uy * v * L, 0.3 + 0.7 * v)
         pk = peaks[j // 2] * L + 2
         cv.dot(px + ux * pk, py + uy * pk, 1.0)
-    for k in range(4):                                       # breathing outline rings
+    for k in range(3):                                       # breathing outline rings (the 4th would
+                                                             # overlap the beating heart and blotch it)
         sc = S * (1 - 0.2 * k) * (1 + 0.03 * math.sin(st["t"] * 2.2 + k * 1.3))
         steps = (int(75 * sc) + 80) // 40 * 40
         ring = _heart_pts(("ring", steps), [2 * math.pi * q / steps for q in range(steps)])

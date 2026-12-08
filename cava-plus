@@ -1,0 +1,2034 @@
+#!/usr/bin/env python3
+"""cava-plus — a fancier front-end for cava.
+
+cava does the audio analysis (raw bar output); this script draws everything:
+12 visual modes (bars, mirror, wave, radial, tunnel, ridges, galaxy, fireworks, kaleido,
+helix, lissajous, heart), synced lyrics (Spotify / lrclib), themes with
+smooth crossfades, beat detection, particles, warp starfield, dancers,
+and a "now playing" panel from playerctl (MPRIS: Brave, Spotify, VLC, ...).
+
+Keys:  x  song info: full / ticker / off      m / → / ←  mode (last = auto-cycle)
+       t  theme (last = auto-cycle, changes on the beat)
+       p  play/pause     d  next song         a  previous song
+       f  particles      s  starfield         g  dancers       v  hearts & sparkles
+       w  weather: auto (season) / snow / petals / rain / leaves / off
+Settings (mode, theme, toggles, ...) are remembered in ~/.config/cava-plus/settings.json
+       o  player: auto-follow (default) / pin Spotify, Brave, ...
+       l  lyrics: full view / karaoke line / off    [ / ]  nudge lyrics sync -/+ 0.25 s
+       z  big lyrics text (the sung line in large block letters) on / off
+       r  Hindi / Punjabi / ... lyrics: Latin letters (default) / original script
+       + / -  gain       h  help              q / Esc  quit
+
+Env:   CAVA_PLUS_INPUT=pipewire   (default pulse) if the bars don't move
+       CAVA_PLUS_SOURCE=<name>    (default auto)  pick a specific audio source
+       CAVA_PLUS_LYRICS=full|line|off (default full)   lyrics view at startup
+       CAVA_PLUS_SP_DC=<cookie>   Spotify lyrics (or put it in ~/.config/cava-plus/sp_dc)
+
+Lyrics come from lrclib.net (free, no account; the artist/title is sent there) and are
+cached in ~/.cache/cava-plus/lyrics.  Your own files in ~/.lyrics/ ("Artist - Title.lrc"
+or "Title.lrc") win over the download.
+"""
+import math, os, random, select, signal, subprocess, sys, termios, threading, time, tty
+import bisect, difflib, hashlib, hmac, json, re, struct, unicodedata
+import urllib.error, urllib.parse, urllib.request
+from collections import deque
+
+CFG_DIR = os.path.expanduser("~/.cache/cava-plus")
+FPS = 60
+
+# ---------------------------------------------------------------- colours
+def hexrgb(h):
+    h = h.lstrip("#"); return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+THEMES = {
+    "neon":      ["#003b00", "#00701c", "#00a82d", "#1aff4d", "#5dff66", "#aaff00"],
+    "synthwave": ["#3a0ca3", "#7209b7", "#f72585", "#ff6d00", "#ffd60a"],
+    "ocean":     ["#03045e", "#0077b6", "#00b4d8", "#90e0ef", "#caf0f8"],
+    "fire":      ["#370617", "#9d0208", "#dc2f02", "#f48c06", "#ffba08", "#fff3b0"],
+    "aurora":    ["#0b3d2e", "#1dd3b0", "#6c63ff", "#ff6ec7"],
+    "sunset":    ["#2d0b3a", "#6a1b4d", "#c0392b", "#e67e22", "#ffd36e"],
+    "ice":       ["#0a1931", "#185adb", "#4fa3ff", "#9ad0ff", "#ffffff"],
+    "candy":     ["#8338ec", "#ff006e", "#fb5607", "#ffbe0b", "#3a86ff"],
+    "toxic":     ["#1a1a2e", "#3a0ca3", "#00f5d4", "#9ef01a", "#f9f871"],
+    "rainbow":   None,  # animated hue
+    "song":      "song",  # the playing song's colour, as Spotify shows it behind the lyrics
+}
+SONG_RGB = [None]                    # set every frame from the lyrics (Spotify gives a colour)
+THEME_NAMES = list(THEMES)
+THEME_AUTO = len(THEME_NAMES)        # extra slot after the last theme = auto-cycle
+THEME_MIN, THEME_MAX = 12.0, 20.0    # auto: change on a beat after 12s, forced by 20s
+FADE = 1.6                           # seconds for the colour crossfade on AUTO theme changes
+FADE_KEY = 0.2                       # manual 't' press: near-instant (a longer fade felt like lag)
+LEVELS = 48
+
+def esc(rgb, bold=False):
+    r, g, b = (max(0, min(255, int(c))) for c in rgb)
+    return f"\x1b[0;{'1;' if bold else ''}38;2;{r};{g};{b}m"
+
+def lerp_stops(stops, t):
+    t = max(0.0, min(1.0, t)) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2); f = t - i
+    a, b = stops[i], stops[i + 1]
+    return tuple(a[k] + (b[k] - a[k]) * f for k in range(3))
+
+def hsv(h, s, v):
+    i = int(h * 6) % 6; f = h * 6 - int(h * 6)
+    p, q, t = v * (1 - s), v * (1 - f * s), v * (1 - (1 - f) * s)
+    r, g, b = [(v, t, p), (q, v, p), (p, v, t), (p, q, v), (t, p, v), (v, p, q)][i]
+    return (r * 255, g * 255, b * 255)
+
+_STATIC = {}
+def theme_rgbs(name, now):
+    if THEMES[name] == "song":
+        c = SONG_RGB[0] or (190, 80, 160)
+        k = 230.0 / max(1.0, max(c)); c = tuple(v * k for v in c)          # full brightness
+        stops = [tuple(v * 0.12 for v in c), tuple(v * 0.5 for v in c), c,
+                 tuple(v + (255 - v) * 0.45 for v in c), tuple(v + (255 - v) * 0.8 for v in c)]
+        return [lerp_stops(stops, i / (LEVELS - 1)) for i in range(LEVELS)]
+    if THEMES[name] is None:
+        return [hsv((now * 0.08 + i / LEVELS * 0.75) % 1, 0.85, 0.35 + 0.65 * i / LEVELS) for i in range(LEVELS)]
+    if name not in _STATIC:
+        stops = [hexrgb(h) for h in THEMES[name]]
+        _STATIC[name] = [lerp_stops(stops, i / (LEVELS - 1)) for i in range(LEVELS)]
+    return _STATIC[name]
+
+def build_palette(name, now, fade=None):
+    """fade = (rgbs_before_switch, t0, seconds): crossfade from the old palette, smoothstep eased."""
+    rgbs = theme_rgbs(name, now)
+    if fade:
+        src, t0, dur = fade
+        f = max(0.0, min(1.0, (now - t0) / max(dur, 1e-3))); f = f * f * (3 - 2 * f)
+        rgbs = [tuple(a[k] + (b[k] - a[k]) * f for k in range(3)) for a, b in zip(src, rgbs)]
+    return [esc(c) for c in rgbs], [esc(c, True) for c in rgbs], rgbs
+
+WHITE = esc((255, 255, 255), True)
+GREY = esc((150, 150, 160))
+DIM = esc((90, 90, 110))
+
+# ---------------------------------------------------------------- cava
+class Cava:
+    def __init__(self):
+        self.vals = []; self.proc = None; self.gen = 0; self.lock = threading.Lock()
+
+    def start(self, bars):
+        self.stop()
+        os.makedirs(CFG_DIR, exist_ok=True)
+        cfg = os.path.join(CFG_DIR, "config")
+        with open(cfg, "w") as f:
+            f.write(f"""[general]
+framerate = {FPS}
+autosens = 1
+bars = {bars}
+[input]
+method = {os.environ.get("CAVA_PLUS_INPUT", "pulse")}
+source = {os.environ.get("CAVA_PLUS_SOURCE", "auto")}
+[output]
+method = raw
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = 1000
+bar_delimiter = 59
+frame_delimiter = 10
+channels = mono
+mono_option = average
+[smoothing]
+monstercat = 1
+noise_reduction = 0.77
+""")
+        self.gen += 1
+        self.proc = subprocess.Popen(["cava", "-p", cfg], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        threading.Thread(target=self._read, args=(self.proc, self.gen), daemon=True).start()
+
+    def _read(self, proc, gen):
+        for line in proc.stdout:
+            if gen != self.gen: break
+            try:
+                v = [int(x) / 1000.0 for x in line.decode().strip().strip(";").split(";") if x]
+            except ValueError:
+                continue
+            with self.lock: self.vals = v
+
+    def get(self):
+        with self.lock: return list(self.vals)
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            try: self.proc.wait(timeout=1)
+            except Exception: self.proc.kill()
+            self.proc = None
+
+# ---------------------------------------------------------------- now playing
+class NowPlaying:
+    """Watches ALL MPRIS players (Spotify, Brave, Firefox, VLC, ...) and follows the right one:
+    whichever is Playing wins; if several play, stick with the current one; if none play,
+    stay on the last one used.  'o' pins/cycles a player manually; 'o' past the end = auto."""
+    FMT = "\t".join(["{{playerInstance}}", "{{status}}", "{{artist}}", "{{title}}", "{{album}}",
+                     "{{position}}", "{{mpris:length}}", "{{playerName}}", "{{mpris:trackid}}"])
+
+    def __init__(self):
+        self.status = ""; self.artist = ""; self.title = ""; self.album = ""
+        self.pos = 0.0; self.length = 0.0; self.player = ""; self.instance = ""; self.trackid = ""
+        self.stamp = time.time(); self.changed_at = 0.0
+        self.players = []; self.pinned = None      # None = auto-follow
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                out = subprocess.run(["playerctl", "-a", "metadata", "--format", self.FMT],
+                                     capture_output=True, text=True, timeout=2).stdout
+                rows = [l.split("\t") for l in out.splitlines()]
+                rows = [r for r in rows if len(r) == 9]
+                self.players = [r[0] for r in rows]
+                byinst = {r[0]: r for r in rows}
+                if self.pinned and self.pinned not in byinst: self.pinned = None
+                if self.pinned:
+                    pick = self.pinned
+                else:
+                    playing = [r[0] for r in rows if r[1] == "Playing"]
+                    if self.instance in playing: pick = self.instance
+                    elif playing:
+                        # prefer a real music app over a browser tab when both play
+                        apps = [i for i in playing if not i.split(".")[0] in ("brave", "chromium", "chrome", "firefox", "vivaldi", "opera", "edge")]
+                        pick = (apps or playing)[0]
+                    elif self.instance in byinst: pick = self.instance
+                    elif rows: pick = rows[0][0]
+                    else: pick = ""
+                if pick:
+                    r = byinst[pick]
+                    if r[3] != self.title or pick != self.instance: self.changed_at = time.time()
+                    self.instance = pick
+                    self.status, self.artist, self.title, self.album = r[1], r[2], r[3], r[4]
+                    self.pos = int(r[5]) / 1e6 if r[5].isdigit() else 0.0
+                    self.length = int(r[6]) / 1e6 if r[6].isdigit() else 0.0
+                    self.player = r[7]; self.trackid = r[8]; self.stamp = time.time()
+                else:
+                    self.status = ""; self.title = ""; self.instance = ""; self.player = ""
+            except Exception:
+                self.status = ""
+            time.sleep(0.5)
+
+    def cycle(self):
+        """o key: auto -> player1 -> player2 -> ... -> auto"""
+        pl = list(self.players)
+        if not pl: return "no players found"
+        if self.pinned is None: self.pinned = pl[0]
+        elif self.pinned in pl and pl.index(self.pinned) + 1 < len(pl): self.pinned = pl[pl.index(self.pinned) + 1]
+        else: self.pinned = None
+        if self.pinned: self.instance = self.pinned
+        return f"player: {self.pinned.split('.')[0]} (pinned)" if self.pinned else "player: auto-follow"
+
+    def position(self):
+        """Interpolated clock that never ticks backwards by small amounts (players report
+        position a little late, which made the time display flicker 0:21 -> 0:22 -> 0:21)."""
+        p = min(self.pos + time.time() - self.stamp, self.length or 1e9) if self.status == "Playing" else self.pos
+        last = getattr(self, "_shown", None)
+        if last is not None and 0 < last - p < 1.5 and self.status == "Playing":
+            p = last                       # hold until the real clock catches up
+        self._shown = p
+        return p
+
+# ---------------------------------------------------------------- lyrics
+LYRICS_API = "https://lrclib.net/api"           # free, open, no account / API key
+LYRICS_CACHE = os.path.join(CFG_DIR, "lyrics")
+LYRICS_LOCAL = os.path.expanduser("~/.lyrics")  # drop your own "Artist - Title.lrc" files here
+_TS = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
+_JUNK = re.compile(r"\s*[(\[【][^)\]】]*(official|video|lyric|audio|\bhd\b|4k|visuali[sz]er|full song|"
+                   r"remaster|\bmv\b|m/v|explicit|clean)[^)\]】]*[)\]】]", re.I)
+
+def parse_lrc(text):
+    """'[01:02.50]line' -> [(62.5, 'line'), ...]; handles several stamps per line, [offset:],
+    and strips enhanced-LRC word stamps <01:02.50>."""
+    out, offset = [], 0.0
+    for raw in (text or "").splitlines():
+        raw = raw.strip()
+        m = re.match(r"\[offset:\s*([+-]?\d+)\]", raw, re.I)
+        if m: offset = int(m.group(1)) / 1000; continue
+        stamps, pos = [], 0
+        while True:
+            m = _TS.match(raw, pos)
+            if not m: break
+            stamps.append(int(m.group(1)) * 60 + float(m.group(2).replace(":", "."))); pos = m.end()
+        line = re.sub(r"<\d+:\d+(?:\.\d+)?>", "", raw[pos:]).strip()
+        for t in stamps: out.append((max(0.0, t - offset), line))
+    out.sort(key=lambda x: x[0])
+    return out
+
+def _lyr_names(artist, title):
+    """Candidate (artist, title) pairs: browsers send 'Artist - Song (Official Video)' as the
+    title and the channel name as the artist, so also try a cleaned / split version."""
+    a = re.sub(r"\s*-\s*Topic$|VEVO$|\s*Official$", "", artist or "", flags=re.I).strip()
+    t = _JUNK.sub("", title or "").strip()
+    t = re.sub(r"\s*\((feat|ft)\.?[^)]*\)", "", t, flags=re.I).strip()
+    out = [(a, t)]
+    if " - " in t:
+        l, r = [x.strip() for x in t.split(" - ", 1)]
+        out += [(l, r), (r, l)]
+    if "|" in t: out.append((a, t.split("|")[0].strip()))
+    first = re.split(r",|&| x | feat\.? | ft\.? ", a, flags=re.I)[0].strip()
+    if first != a: out.append((first, t))
+    seen, res = set(), []
+    for p in out:
+        if p[1] and p not in seen: seen.add(p); res.append(p)
+    return res
+
+def _http_json(path, params):
+    url = f"{LYRICS_API}/{path}?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "cava-plus (terminal music visualizer)"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404: return None
+        raise
+
+SP_DC_FILE = os.path.expanduser("~/.config/cava-plus/sp_dc")
+
+class SpotifyError(Exception):
+    pass
+
+class Spotify:
+    """Spotify's own lyrics (the ones the Spotify app shows, mostly from Musixmatch).
+    Uses Spotify's private web-player API with YOUR login cookie (sp_dc) - unofficial and
+    against Spotify's terms, can stop working whenever Spotify changes things.  The web
+    player's token needs a TOTP code whose secret Spotify rotates; the current secret is read
+    from a public list kept up to date by the spot-secrets-go project."""
+    TOKEN = "https://open.spotify.com/api/token"
+    TIME = "https://open.spotify.com/api/server-time"
+    SECRETS = "https://raw.githubusercontent.com/xyloflake/spot-secrets-go/main/secrets/secretDict.json"
+    WEB = "https://open.spotify.com/"
+    PATHFINDER = "https://api-partner.spotify.com/pathfinder/v2/query"
+    # the web player's own search ("searchSuggestions" persisted query).  The public search API
+    # refuses web-player tokens (always HTTP 429).  If Spotify changes the hash, a fresh one is
+    # read out of the current web-player script.
+    SEARCH_HASH = "384b40abf8539c17d0627bc004f87b92b98bead65ff7173f68895633c66b1c06"
+    LYRICS = "https://spclient.wg.spotify.com/color-lyrics/v2/track/"
+    UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/131.0.0.0 Safari/537.36")
+
+    def __init__(self):
+        self.tok = None; self.exp = 0.0; self.lock = threading.Lock(); self.missed = set()
+        self.cool_until = 0.0                               # after HTTP 429: leave Spotify alone a while
+
+    def cookie(self):
+        v = os.environ.get("CAVA_PLUS_SP_DC", "")
+        if not v:
+            try:
+                with open(SP_DC_FILE) as f: v = f.read()
+            except OSError:
+                v = ""
+        v = v.strip().strip('"')
+        return v[6:] if v.startswith("sp_dc=") else v
+
+    def enabled(self):
+        return bool(self.cookie())
+
+    def _req(self, url, headers=None, params=None, body=None, raw=False):
+        if params: url += "?" + urllib.parse.urlencode(params)
+        host = urllib.parse.urlparse(url).netloc
+        h = {"User-Agent": self.UA, **(headers or {})}
+        if body is not None: h["Content-Type"] = "application/json;charset=UTF-8"
+        req = urllib.request.Request(url, headers=h, method="POST" if body is not None else "GET",
+                                     data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(req, timeout=15 if raw else 8) as r:
+                return r.read().decode("utf-8", "replace") if raw else json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404: return None
+            if e.code == 429:
+                ra = e.headers.get("Retry-After", "")
+                wait = min(1800, int(ra)) if ra.isdigit() else 300
+                self.cool_until = time.time() + wait
+                raise SpotifyError(f"rate limited, pausing {wait // 60 or 1} min")
+            raise SpotifyError(f"HTTP {e.code} from {host}")
+        except urllib.error.URLError as e:
+            raise SpotifyError(f"can't reach {host} ({str(e.reason)[:50]})")
+        except ValueError:
+            raise SpotifyError(f"bad reply from {host}")
+
+    def _secret(self):
+        path = os.path.join(CFG_DIR, "spotify_secrets.json"); d = None
+        try:
+            if time.time() - os.path.getmtime(path) < 12 * 3600:
+                with open(path) as f: d = json.load(f)
+        except (OSError, ValueError):
+            pass
+        if d is None:
+            try:
+                d = self._req(self.SECRETS)
+                os.makedirs(CFG_DIR, exist_ok=True)
+                with open(path, "w") as f: json.dump(d, f)
+            except (SpotifyError, OSError):
+                try:
+                    with open(path) as f: d = json.load(f)      # stale copy is better than none
+                except (OSError, ValueError):
+                    raise SpotifyError("couldn't get the web-player secret")
+        ver = max(d, key=int)
+        return "".join(str(c ^ (i % 33 + 9)) for i, c in enumerate(d[ver])).encode(), ver
+
+    @staticmethod
+    def totp(key, t):
+        h = hmac.new(key, struct.pack(">Q", int(t) // 30), hashlib.sha1).digest()
+        o = h[-1] & 15
+        return f"{(struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+
+    def token(self, force=False):
+        with self.lock:
+            if self.tok and not force and time.time() < self.exp - 60: return self.tok
+            key, ver = self._secret()
+            server = (self._req(self.TIME) or {}).get("serverTime") or time.time()
+            params = {"reason": "transport", "productType": "web-player", "totp": self.totp(key, time.time()),
+                      "totpServer": self.totp(key, server), "totpVer": ver, "ts": int(time.time())}
+            try:
+                d = self._req(self.TOKEN, {"Cookie": f"sp_dc={self.cookie()}"}, params)
+            except SpotifyError as e:
+                raise SpotifyError(f"login refused ({e}); the web-player secret may be out of date")
+            if not d or not d.get("accessToken"): raise SpotifyError("no access token in reply")
+            if d.get("isAnonymous"): raise SpotifyError("sp_dc cookie is invalid or expired")
+            self.tok = d["accessToken"]
+            self.exp = d.get("accessTokenExpirationTimestampMs", 0) / 1000 or time.time() + 1800
+            return self.tok
+
+    def _api(self, url, params=None, body=None):
+        for attempt in (0, 1):
+            h = {"Authorization": f"Bearer {self.token(force=attempt == 1)}", "App-Platform": "WebPlayer"}
+            try:
+                return self._req(url, h, params, body)
+            except SpotifyError as e:
+                if attempt or "HTTP 401" not in str(e): raise
+
+    def _search_hash(self, refresh=False):
+        path = os.path.join(CFG_DIR, "spotify_search_hash")
+        try:
+            with open(path) as f: cached = f.read().strip()
+        except OSError:
+            cached = ""
+        if not refresh: return cached or self.SEARCH_HASH
+        html = self._req(self.WEB, raw=True) or ""
+        for js in sorted(set(re.findall(r'https://open[a-z.-]*spotifycdn\.com/cdn/build/web-player/'
+                                        r'web-player\.[0-9a-f]+\.js', html))):
+            m = re.search(r'"searchSuggestions","query","([0-9a-f]{64})"', self._req(js, raw=True) or "")
+            if m:
+                try:
+                    os.makedirs(CFG_DIR, exist_ok=True)
+                    with open(path, "w") as f: f.write(m.group(1))
+                except OSError:
+                    pass
+                return m.group(1)
+        raise SpotifyError("search changed and no new search hash was found")
+
+    def search(self, query):
+        """tracks for a query, via the web player's own search: [(id, name, [artists], seconds)]"""
+        for attempt in (0, 1):
+            body = {"variables": {"query": query, "limit": 30, "numberOfTopResults": 30, "offset": 0,
+                                  "includeAuthors": False, "includeAlbumPreReleases": False,
+                                  "includeEpisodeContentRatingsV2": False},
+                    "operationName": "searchSuggestions",
+                    "extensions": {"persistedQuery": {"version": 1, "sha256Hash": self._search_hash(attempt == 1)}}}
+            try:
+                d = self._api(self.PATHFINDER, body=body)
+            except SpotifyError as e:
+                if attempt or not re.search(r"HTTP (400|404|412)", str(e)): raise
+                continue
+            items = (((d or {}).get("data") or {}).get("searchV2") or {}).get("topResultsV2", {}).get("itemsV2")
+            if items is None:                               # e.g. PersistedQueryNotFound
+                if attempt: raise SpotifyError("search reply had no results section")
+                continue
+            out = []
+            for it in items:
+                x = (it.get("item") or {}).get("data") or {}
+                if x.get("__typename") != "Track" or not x.get("uri"): continue
+                out.append((x["uri"].split(":")[-1], x.get("name") or "",
+                            [a.get("profile", {}).get("name", "") for a in (x.get("artists") or {}).get("items", [])],
+                            ((x.get("duration") or {}).get("totalMilliseconds") or 0) / 1000))
+            return out
+        return []
+
+    def track_id(self, names, length, hint):
+        m = re.search(r"track[/:]([A-Za-z0-9]{22})", hint or "")
+        if m: return m.group(1)                              # Spotify desktop app tells us directly
+        sim = lambda a, b: difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
+        best, bs = None, -1e9
+        for a, t in names[:3]:
+            a1 = re.split(r",|&", a)[0].strip()
+            for tid, name, artists, dur in self.search(f"{t} {a1}".strip()):
+                sc = 60 * sim(t, name) + 30 * max([sim(a1, x) for x in artists] + [0])
+                if length and dur: sc -= min(40, abs(dur - length) * 2)
+                if sc > bs: best, bs = tid, sc
+            if bs >= 75: break
+        return best if bs >= 45 else None
+
+    def find(self, names, length, hint):
+        tid = self.track_id(names, length, hint)
+        if not tid: return None
+        d = self._api(self.LYRICS + tid, {"format": "json", "vocalRemoval": "false", "market": "from_token"})
+        ly = (d or {}).get("lyrics") or {}
+        lines = ly.get("lines") or []
+        if not lines: return None
+        prov = ly.get("providerDisplayName") or ly.get("provider") or ""
+        src = "Spotify" + (f" · {prov}" if prov else "")
+        cols = (d or {}).get("colors") or {}
+        rgb = lambda v: [(v >> 16) & 255, (v >> 8) & 255, v & 255] if isinstance(v, int) else None
+        colors = {"bg": rgb(cols.get("background")), "hi": rgb(cols.get("highlightText"))}
+        if ly.get("syncType") == "LINE_SYNCED":
+            out = []
+            for l in lines:
+                ms = int(l.get("startTimeMs") or 0); w = (l.get("words") or "").strip()
+                out.append(f"[{ms // 60000:02d}:{ms % 60000 / 1000:05.2f}]{'' if w == '♪' else w}")
+            return {"synced": "\n".join(out), "plain": "", "src": src, "colors": colors}
+        return {"synced": "", "plain": "\n".join(l.get("words") or "" for l in lines), "src": src, "colors": colors}
+
+SPOTIFY = Spotify()
+
+def _lrclib(names, album, length):
+    best, best_score = None, -1e9
+    def consider(rec):
+        nonlocal best, best_score
+        if not rec or rec.get("instrumental") or not (rec.get("syncedLyrics") or rec.get("plainLyrics")): return
+        s = 100 if rec.get("syncedLyrics") else 0
+        if length and rec.get("duration"): s -= min(60, abs(rec["duration"] - length) * 4)
+        if s > best_score: best, best_score = rec, s
+    a0, t0 = names[0]
+    if a0 and length:
+        consider(_http_json("get", {"artist_name": a0, "track_name": t0, "album_name": album or "",
+                                    "duration": int(round(length))}))
+    for a, t in names:
+        if best_score >= 90: break                          # synced + duration matches: done
+        for rec in _http_json("search", {"track_name": t, "artist_name": a} if a else {"q": t}) or []:
+            consider(rec)
+    if best_score < 90:
+        for rec in _http_json("search", {"q": f"{t0} {a0}".strip()}) or []: consider(rec)
+    return ({"synced": best.get("syncedLyrics") or "", "plain": best.get("plainLyrics") or "",
+             "src": "lrclib.net"} if best else None)
+
+def _save_cache(path, res):
+    try:
+        os.makedirs(LYRICS_CACHE, exist_ok=True)
+        with open(path, "w") as f: json.dump(res, f)
+    except OSError:
+        pass
+
+def find_lyrics(artist, title, album, length, trackid=""):
+    """-> (result or None, note).  result = {'synced': lrc, 'plain': text, 'src': str}.
+    Order: your ~/.lyrics files, then Spotify (if your sp_dc cookie is set up), then the cache,
+    then lrclib.net.  note = why Spotify failed, if it did.  Raises on lrclib network errors."""
+    names = _lyr_names(artist, title)
+    for a, t in names:                                     # 1. user's own .lrc / .txt files
+        for fn in (f"{a} - {t}", t):
+            for ext in (".lrc", ".txt"):
+                p = os.path.join(LYRICS_LOCAL, (fn + ext).replace("/", "_"))
+                if os.path.isfile(p):
+                    with open(p, encoding="utf-8", errors="replace") as f: txt = f.read()
+                    return {"synced": txt if parse_lrc(txt) else "", "plain": "" if parse_lrc(txt) else txt,
+                            "src": "~/.lyrics"}, ""
+    key = hashlib.sha1(f"{artist}\n{title}".lower().encode()).hexdigest()[:20]
+    cpath = os.path.join(LYRICS_CACHE, key + ".json")
+    try:
+        with open(cpath) as f: c = json.load(f)
+        if c.get("none") and time.time() - c.get("at", 0) > 6 * 3600: c = None   # retry misses
+        if c and str(c.get("src", "")).startswith("Spotify") and "colors" not in c: c["sp_tried"] = False
+    except (OSError, ValueError):
+        c = None
+    note = ""
+    if SPOTIFY.enabled() and time.time() < SPOTIFY.cool_until and not (c and c.get("sp_tried")):
+        note = "spotify: rate limited, using lrclib for now"
+    elif SPOTIFY.enabled() and not (c and c.get("sp_tried")) and key not in SPOTIFY.missed:
+        try:                                                # 2. Spotify
+            r = SPOTIFY.find(names, length, trackid)
+            if r:
+                r["sp_tried"] = True; _save_cache(cpath, r); return r, ""
+            SPOTIFY.missed.add(key)
+            if c: c["sp_tried"] = True; _save_cache(cpath, c)
+        except SpotifyError as e:
+            note = f"spotify: {e}"
+    if c: return (None if c.get("none") else c), note       # 3. cache
+    res = _lrclib(names, album, length)                    # 4. lrclib.net
+    res = res or {"none": True, "at": time.time()}
+    if SPOTIFY.enabled() and not note: res["sp_tried"] = True
+    _save_cache(cpath, res)
+    return (None if res.get("none") else res), note
+
+# ---------------------------------------------------------------- romanization
+# Spotify gives Hindi / Punjabi / ... lyrics in their own script. Terminals (VTE: GNOME Terminal,
+# Terminator) can't shape those scripts properly and the big pixel font has no such letters, so
+# by default they are spelled out in Latin letters ("dil jhoom jaae"), toggled with 'r'.
+_IN_CONS = dict(zip("कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ",
+                    "k kh g gh n ch chh j jh n t th d dh n t th d dh n p ph b bh m y r l v sh sh s h l".split()))
+_IN_NUKTA = {"क": "q", "ख": "kh", "ग": "gh", "ज": "z", "ड": "r", "ढ": "rh", "फ": "f", "य": "y"}
+_IN_PRE = dict(zip("\u0958\u0959\u095a\u095b\u095c\u095d\u095e\u095f", "q kh gh z r rh f y".split()))
+_IN_VOW = dict(zip("अआइईउऊऋएऐओऔऑऍ", "a aa i ee u oo ri e ai o au o e".split()))
+_IN_MAT = dict(zip("ािीुूृेैोौॉॅ", "aa i ee u oo ri e ai o au o e".split()))
+_IN_MISC = {"ं": "n", "ँ": "n", "ः": "h", "।": ".", "॥": ".", "ॐ": "om", "\u0a70": "n", "\u0a71": ""}
+_IN_OFFSET = ((0x0900, 0x097F, 0), (0x0980, 0x09FF, 0x80), (0x0A00, 0x0A7F, 0x100), (0x0A80, 0x0AFF, 0x180))
+
+def _in_norm(ch):
+    """Bengali / Gurmukhi / Gujarati letters -> the matching Devanagari letter (same layout)"""
+    o = ord(ch)
+    if ch in _IN_MISC: return ch
+    for lo, hi, off in _IN_OFFSET:
+        if lo <= o <= hi: return chr(o - off)
+    return ch
+
+def is_indic(s):
+    return any(0x0900 <= ord(c) <= 0x0AFF for c in s)
+
+def _roman_word(w):
+    toks = []                                    # [text, vowel] for consonants, [text, None] otherwise
+    for ch in w:
+        c = _in_norm(ch)
+        if c in _IN_PRE: toks.append([_IN_PRE[c], "a"])
+        elif c in _IN_CONS: toks.append([_IN_CONS[c], "a"])
+        elif c == "\u093c" and toks and toks[-1][1] is not None:          # nukta: k -> q, j -> z ...
+            dev = next((k for k, v in _IN_CONS.items() if v == toks[-1][0]), None)
+            if dev in _IN_NUKTA: toks[-1][0] = _IN_NUKTA[dev]
+        elif c in _IN_MAT and toks and toks[-1][1] is not None: toks[-1][1] = _IN_MAT[c]
+        elif c == "\u094d" and toks and toks[-1][1] is not None: toks[-1][1] = ""   # virama
+        elif c in _IN_VOW: toks.append([_IN_VOW[c], None])
+        elif c in _IN_MISC: toks.append([_IN_MISC[c], None])
+        elif "\u0966" <= c <= "\u096f": toks.append([str(ord(c) - 0x966), None])
+        else: toks.append([c, None])
+    cons = [i for i, t in enumerate(toks) if t[1] is not None]
+    if cons and cons[-1] == len(toks) - 1 and toks[-1][1] == "a" and len(toks) > 1:
+        toks[-1][1] = ""                         # no "a" at the end of a word: dil, not dila
+    for i in range(len(toks) - 2, 0, -1):        # V C(a) C V -> drop the a: karnaa, not karanaa
+        t, p, n = toks[i], toks[i - 1], toks[i + 1]
+        if (t[1] == "a" and n[1] and (p[1] or (p[1] is None and p[0] in _IN_VOW.values()))):
+            t[1] = ""
+    w = "".join(t[0] + (t[1] or "") for t in toks)
+    if len(w) >= 3 and w[-2:] in ("aa", "ee") and w[-3] not in "aeiou":
+        w = w[:-2] + ("a" if w[-1] == "a" else "i")   # Bollywood style: tera, hi, zindagi
+    return w
+
+def romanize(s):
+    out, word = [], []
+    for ch in s + " ":
+        if 0x0900 <= ord(ch) <= 0x0AFF: word.append(ch); continue
+        if word: out.append(_roman_word("".join(word))); word = []
+        out.append(ch)
+    return "".join(out)[:-1]
+
+class Lyrics:
+    """Fetches lyrics in the background whenever the song changes."""
+    def __init__(self):
+        self.key = None; self.lines = []; self.times = []; self.plain = []; self.status = ""; self.src = ""
+        self.offset = 0.0                                   # [ / ] keys: manual sync nudge
+        self.err_at = 0.0                                   # network error: retry after 30 s
+        self.note = ""                                      # e.g. why Spotify didn't work
+        self.roman = True; self.orig = []; self.romanized = []  # 'r' key: Latin letters for Hindi etc.
+        self.colors = None                                  # the song's colour from Spotify
+
+    def want(self, np):
+        key = (np.artist, np.title)
+        if key == self.key and not (self.err_at and time.time() - self.err_at > 30): return
+        self.err_at = 0.0
+        self.key = key; self.times = []; self.lines = []; self.plain = []; self.src = ""; self.note = ""
+        self.orig = []; self.romanized = []; self.colors = None
+        if not np.title: self.status = ""; return
+        self.status = "searching for lyrics…"
+        threading.Thread(target=self._fetch, args=(key, np.album, np.length, np.trackid), daemon=True).start()
+
+    def _fetch(self, key, album, length, trackid):
+        note = ""
+        try:
+            res, note = find_lyrics(key[0], key[1], album, length, trackid); err = None
+        except Exception as e:
+            res = None
+            reason = getattr(e, "reason", e)
+            err = ("lyrics: lrclib.net is blocked by this network (SSL certificate check failed)"
+                   if "CERTIFICATE_VERIFY_FAILED" in str(reason) else f"couldn't reach lrclib.net ({str(reason)[:60]})")
+        if self.key != key: return                          # song changed while we were fetching
+        lines, plain = [], []
+        if res:
+            lines = parse_lrc(res.get("synced"))
+            if not lines: plain = (res.get("plain") or "").splitlines()
+        # empty LRC lines = instrumental breaks: keep long ones (shown as ● ● ●), drop short ones
+        items = []
+        for i, (t, s) in enumerate(lines):
+            nxt = lines[i + 1][0] if i + 1 < len(lines) else t + 10
+            if s or nxt - t >= 4: items.append((t, s))
+        if items and items[0][0] >= 4 and items[0][1]: items.insert(0, (0.0, ""))   # intro
+        if any(is_indic(x) for _, x in items) or any(is_indic(x) for x in plain):
+            self.orig = (items, plain)
+            self.romanized = ([(t, romanize(x)) for t, x in items], [romanize(x) for x in plain])
+            if self.roman: items, plain = self.romanized
+        bgc = ((res or {}).get("colors") or {}).get("bg")
+        self.colors = tuple(bgc) if bgc and sum(bgc) > 30 else None
+        self.lines, self.plain, self.src, self.note = items, plain, (res or {}).get("src", ""), note
+        self.times = [x[0] for x in items]
+        self.status = err or ("" if items or plain else "no lyrics found for this song")
+        if note and self.status: self.status += f"  ({note})"
+        if err: self.err_at = time.time()
+
+    def toggle_roman(self):
+        self.roman = not self.roman
+        if self.orig: self.lines, self.plain = self.romanized if self.roman else self.orig
+
+    def index(self, t):
+        """index of the line being sung at time t (-1 before the first one)"""
+        return bisect.bisect_right(self.times, t + self.offset) - 1
+
+NP = None
+def ctl(cmd):
+    args = ["playerctl"] + (["-p", NP.instance] if NP and NP.instance else []) + [cmd]
+    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+# ---------------------------------------------------------------- frame grid
+def cw(ch):
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+class Grid:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.ch = [[" "] * w for _ in range(h)]
+        self.co = [[None] * w for _ in range(h)]
+
+    def put(self, r, c, ch, col):
+        if 0 <= r < self.h and 0 <= c < self.w:
+            self.ch[r][c] = ch; self.co[r][c] = col
+
+    def text(self, r, c, s, col):
+        if not 0 <= r < self.h: return
+        for chx in s:
+            w = cw(chx)
+            if c + w > self.w: break
+            if c >= 0:
+                self.ch[r][c] = chx; self.co[r][c] = col
+                if w == 2: self.ch[r][c + 1] = ""; self.co[r][c + 1] = col
+            c += w
+
+    def fill(self, r0, c0, h, w):
+        for r in range(max(0, r0), min(self.h, r0 + h)):
+            for c in range(max(0, c0), min(self.w, c0 + w)):
+                self.ch[r][c] = " "; self.co[r][c] = None
+
+    def render(self):
+        out = ["\x1b[?2026h\x1b[H"]
+        for r in range(self.h):
+            last = 0
+            chs, cos = self.ch[r], self.co[r]
+            for c in range(self.w):
+                col = cos[c]
+                if col is not last:
+                    out.append(col or "\x1b[0m"); last = col
+                out.append(chs[c])
+            if r < self.h - 1: out.append("\r\n")
+        out.append("\x1b[0m\x1b[?2026l")
+        return "".join(out)
+
+def text_width(s):
+    return sum(cw(c) for c in s)
+
+# braille canvas (2x4 dots per cell)
+BMAP = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+
+class Canvas:
+    def __init__(self, w, h):
+        self.w, self.h = w, h; self.pw, self.ph = w * 2, h * 4
+        self.bits = bytearray(w * h); self.inten = [0.0] * (w * h)
+
+    def dot(self, x, y, i):
+        x = int(x); y = int(y)
+        if 0 <= x < self.pw and 0 <= y < self.ph:
+            k = (y >> 2) * self.w + (x >> 1)
+            self.bits[k] |= BMAP[y & 3][x & 1]
+            if i > self.inten[k]: self.inten[k] = i
+
+    def line(self, x0, y0, x1, y1, i):
+        n = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        for s in range(n + 1):
+            t = s / n
+            self.dot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, i)
+
+    def blit(self, g, pal, floor=0.35):
+        # map intensity onto the BRIGHT part of the gradient: the bottom stops of most themes
+        # are near-black, so faint dots used to vanish and everything looked muddy/dark
+        span = 1.0 - floor
+        for k, b in enumerate(self.bits):
+            if b:
+                r, c = divmod(k, self.w)
+                g.put(r, c, chr(0x2800 + b), pal[min(LEVELS - 1, int((floor + span * self.inten[k]) * (LEVELS - 1)))])
+
+# ---------------------------------------------------------------- visual modes
+BLOCKS = " ▁▂▃▄▅▆▇█"
+
+def mode_bars(g, vals, peaks, pal, st):
+    H, W, n = g.h, g.w, len(vals)
+    if not n: return
+    step = max(2, W // n); bw = max(1, step - 1)
+    off = (W - n * step) // 2
+    rowcol = [pal[min(LEVELS - 1, int((H - 1 - r) / max(1, H - 1) * (LEVELS - 1)))] for r in range(H)]
+    for i, v in enumerate(vals):
+        h8 = int(v * H * 8); full, rem = divmod(h8, 8); x0 = off + i * step
+        for r in range(min(full, H)):
+            row = H - 1 - r
+            for dx in range(bw): g.put(row, x0 + dx, "█", rowcol[row])
+        if rem and full < H:
+            row = H - 1 - full
+            for dx in range(bw): g.put(row, x0 + dx, BLOCKS[rem], rowcol[row])
+        pr = H - 1 - int(peaks[i] * H)
+        if 0 <= pr < H and pr < H - 1 - full:
+            for dx in range(bw): g.put(pr, x0 + dx, "▔", WHITE)
+
+def mode_mirror(g, vals, peaks, pal, st):
+    H, W, n = g.h, g.w, len(vals)
+    if not n: return
+    step = max(2, W // n); bw = max(1, step - 1); off = (W - n * step) // 2
+    mid = H // 2; half = max(1, mid)
+    for i, v in enumerate(vals):
+        x0 = off + i * step
+        h8 = int(v * half * 8); full, rem = divmod(h8, 8)
+        for r in range(min(full, half)):
+            col = pal[min(LEVELS - 1, int(r / half * (LEVELS - 1)))]
+            for dx in range(bw):
+                g.put(mid - 1 - r, x0 + dx, "█", col); g.put(mid + r, x0 + dx, "█", col)
+        if rem and full < half:
+            col = pal[min(LEVELS - 1, int(full / half * (LEVELS - 1)))]
+            for dx in range(bw):
+                g.put(mid - 1 - full, x0 + dx, BLOCKS[rem], col)
+                if rem >= 4: g.put(mid + full, x0 + dx, "▀", col)
+
+def resample(vals, n):
+    m = len(vals)
+    if m == 0: return [0.0] * n
+    out = []
+    for k in range(n):
+        x = k / max(1, n - 1) * (m - 1); i = int(x); f = x - i
+        b = vals[min(i + 1, m - 1)]
+        out.append(vals[i] * (1 - f) + b * f)
+    return out
+
+def mode_wave(g, vals, peaks, pal, st):
+    cv = Canvas(g.w, g.h); mid = cv.ph / 2; amp = cv.ph * 0.46
+    pts = resample(vals, max(2, cv.pw // 3))
+    st["trail"].append(pts)
+    hist = list(st["trail"])
+    for age, p in enumerate(hist):
+        inten = 0.25 + 0.75 * (age + 1) / len(hist)
+        xs = cv.pw / max(1, len(p) - 1)
+        for k in range(len(p) - 1):
+            x0, x1 = k * xs, (k + 1) * xs
+            a, b = p[k] * amp, p[k + 1] * amp
+            i = inten * (0.35 + 0.65 * max(p[k], p[k + 1]))
+            cv.line(x0, mid - a, x1, mid - b, i)
+            cv.line(x0, mid + a, x1, mid + b, i)
+    for x in range(0, cv.pw, 2): cv.dot(x, mid, 0.15)
+    cv.blit(g, pal)
+
+def mode_radial(g, vals, peaks, pal, st):
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2
+    size = min(cv.pw, cv.ph)
+    r0 = size * 0.2 * (1 + 0.25 * st["kick"]); L = size * 0.3
+    n = len(vals); rot = st["t"] * 0.4
+    if not n: return
+    for i, v in enumerate(vals):
+        for sgn in (1, -1):
+            a = rot + sgn * math.pi * (i + 0.5) / n
+            ca, sa = math.cos(a), math.sin(a)
+            cv.line(cx + ca * r0, cy + sa * r0, cx + ca * (r0 + v * L), cy + sa * (r0 + v * L), 0.3 + 0.7 * v)
+            pk = r0 + peaks[i] * L + 2
+            cv.dot(cx + ca * pk, cy + sa * pk, 1.0)
+    steps = int(2 * math.pi * r0)
+    for s in range(steps):
+        a = 2 * math.pi * s / steps
+        cv.dot(cx + math.cos(a) * (r0 - 2), cy + math.sin(a) * (r0 - 2), 0.4 + 0.6 * st["kick"])
+    r1 = r0 * 0.45 * (0.6 + st["bass"])
+    for s in range(int(2 * math.pi * r1) + 1):
+        a = 2 * math.pi * s / max(1, int(2 * math.pi * r1)) - rot * 2
+        cv.dot(cx + math.cos(a) * r1, cy + math.sin(a) * r1, 0.9)
+    cv.blit(g, pal)
+
+def band_at(vals, f):
+    return vals[min(len(vals) - 1, int(f * len(vals)))] if vals else 0.0
+
+def mode_tunnel(g, vals, peaks, pal, st):
+    """Rings fly out of the centre (one per beat + a steady stream); each ring wobbles
+    with the spectrum and speeds up as it comes 'closer' -> 3D tunnel feel."""
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2; R = math.hypot(cx, cy)
+    rings = st.setdefault("rings", [])
+    st["ring_acc"] = st.get("ring_acc", 0.0) + st["dt"]
+    if st["beat"]: rings.append([0.02, 0.6 + st["bass"]])
+    if st["ring_acc"] > 0.3: st["ring_acc"] = 0.0; rings.append([0.02, 0.25 + st["energy"]])
+    keep = []; rot = st["t"] * 0.5
+    for r in rings:
+        r[0] += st["dt"] * (0.25 + 1.4 * st["energy"]) * (0.25 + 1.5 * r[0])
+        if r[0] > 1.05: continue
+        keep.append(r)
+        rad = r[0] * R; n = max(16, min(260, int(2 * math.pi * rad / 2)))
+        inten = min(1.0, 0.15 + r[0] * 0.9) * min(1.0, r[1])
+        for s in range(n):
+            f = s / n; a = 2 * math.pi * f + rot * (1 if len(keep) % 2 else -1)
+            rr = rad * (1 + 0.22 * band_at(vals, abs(f * 2 - 1)))
+            cv.dot(cx + math.cos(a) * rr, cy + math.sin(a) * rr, inten)
+    st["rings"] = keep[-14:]
+    cv.blit(g, pal)
+
+def mode_fireworks(g, vals, peaks, pal, st):
+    """Rockets launch on beats (and now and then on their own), burst into a ring of
+    sparks that fall with gravity and leave short fading trails."""
+    cv = Canvas(g.w, g.h); pw, ph = cv.pw, cv.ph; dt = st["dt"]
+    fw = st.setdefault("fw", {"rockets": [], "sparks": [], "acc": 0.0})
+    fw["acc"] += dt
+    if (st["beat"] or fw["acc"] > 0.55) and len(fw["rockets"]) < 6:
+        fw["acc"] = 0.0
+        fw["rockets"].append([random.uniform(pw * 0.15, pw * 0.85), ph, random.uniform(-14, 14),
+                              -ph * random.uniform(0.9, 1.25) * (0.8 + 0.6 * st["bass"]),
+                              random.uniform(0.55, 1.0)])     # x, y, vx, vy, colour level
+    keep = []
+    for r in fw["rockets"]:
+        ox, oy = r[0], r[1]
+        r[0] += r[2] * dt; r[1] += r[3] * dt; r[3] += ph * 0.9 * dt
+        cv.line(ox, oy, r[0], r[1], 0.9)
+        if r[3] >= -ph * 0.08:                                  # apex reached -> burst
+            n = int(48 + 60 * st["energy"]); sp = ph * random.uniform(0.45, 0.75)
+            for k in range(n):
+                a = 2 * math.pi * k / n + random.uniform(-0.05, 0.05); v = sp * random.uniform(0.6, 1.0)
+                fw["sparks"].append([r[0], r[1], math.cos(a) * v * 1.6, math.sin(a) * v, 1.0, r[4]])
+        else:
+            keep.append(r)
+    fw["rockets"] = keep
+    live = []
+    for s in fw["sparks"]:
+        ox, oy = s[0], s[1]
+        s[0] += s[2] * dt; s[1] += s[3] * dt; s[2] *= 0.985; s[3] = s[3] * 0.985 + ph * 0.45 * dt
+        s[4] -= dt * 0.75
+        if s[4] > 0 and -10 < s[1] < ph + 4:
+            live.append(s)
+            tl = 0.07 + 0.05 * s[4]                                   # streak = recent path
+            cv.line(s[0] - s[2] * tl, s[1] - s[3] * tl, s[0], s[1], s[4] * s[5])
+    fw["sparks"] = live[-900:]
+    cv.blit(g, pal)
+
+def mode_kaleido(g, vals, peaks, pal, st):
+    """Kaleidoscope: the spectrum is drawn as a curve in one wedge and mirrored into
+    12 wedges (6-fold symmetry with reflections); it slowly rotates and breathes on kicks."""
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2; R = min(cx / 1.6, cy) * 0.95
+    n = 24; rot = st["t"] * 0.35; puff = 1 + 0.15 * st["kick"]
+    pts = []
+    for k in range(n + 1):
+        f = k / n; v = band_at(vals, f)
+        rr = R * (0.18 + 0.82 * f) * puff
+        pts.append((rr, (math.pi / 6) * (0.1 + 0.9 * v) * math.sin(math.pi * min(1.0, f * 1.05)) + 0.02, 0.3 + 0.7 * v))
+    for layer, (scale, spin, dim) in enumerate(((1.0, rot, 1.0), (0.55, -rot * 1.7 + 0.5, 0.75))):
+        for w in range(6):
+            base = spin + w * math.pi / 3
+            ends = []
+            for sgn in (1, -1):
+                prev = None
+                for rr, ang, i in pts:
+                    a = base + sgn * ang
+                    p = (cx + math.cos(a) * rr * scale * 1.6, cy + math.sin(a) * rr * scale)
+                    if prev: cv.line(prev[0], prev[1], p[0], p[1], i * dim)
+                    prev = p
+                ends.append(prev)
+            cv.line(ends[0][0], ends[0][1], ends[1][0], ends[1][1], 0.8 * dim)   # close the petal
+    for k in range(48):                                         # pulsing centre
+        a = 2 * math.pi * k / 48 - rot * 2; r0 = R * 0.12 * (1 + st["bass"])
+        cv.dot(cx + math.cos(a) * r0 * 1.6, cy + math.sin(a) * r0, 1.0)
+    cv.blit(g, pal)
+
+def mode_helix(g, vals, peaks, pal, st):
+    """DNA double helix scrolling sideways; strand thickness follows the spectrum,
+    rungs flash on the beat, the twist speeds up with the energy."""
+    cv = Canvas(g.w, g.h); pw, ph = cv.pw, cv.ph; mid = ph / 2
+    st["hx"] = st.get("hx", 0.0) + st["dt"] * (1.5 + 6 * st["energy"])
+    ph0 = st["hx"]; turns = 3.0; amp_base = ph * 0.32
+    prev = [None, None]
+    for x in range(0, pw, 2):
+        f = x / pw; v = band_at(vals, abs(f * 2 - 1))
+        amp = amp_base * (0.55 + 0.6 * v)
+        a = f * turns * 2 * math.pi + ph0
+        for s in (0, 1):
+            y = mid + math.sin(a + s * math.pi) * amp
+            depth = 0.5 + 0.5 * math.cos(a + s * math.pi)        # front strand brighter
+            if prev[s]: cv.line(prev[s][0], prev[s][1], x, y, 0.25 + 0.75 * depth)
+            prev[s] = (x, y)
+        if x % 12 == 0:                                          # rungs
+            y1 = mid + math.sin(a) * amp; y2 = mid - math.sin(a) * amp
+            cv.line(x, y1, x, y2, (0.3 + 0.7 * v) * (0.5 + 0.5 * st["kick"]))
+    cv.blit(g, pal)
+
+def mode_lissajous(g, vals, peaks, pal, st):
+    """Oscilloscope Lissajous figure: bass and treble set the two frequencies, the
+    shape morphs with the music and leaves a glowing afterimage."""
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2
+    n = len(vals) or 1
+    bass = sum(vals[:max(1, n // 6)]) / max(1, n // 6); treb = sum(vals[n // 2:]) / max(1, n - n // 2)
+    st["lj"] = st.get("lj", 0.0) + st["dt"] * (0.4 + 1.5 * st["energy"])
+    fa = 3 + round(bass * 3); fb = 2 + round(treb * 4)
+    trail = st.setdefault("lj_trail", deque(maxlen=3))
+    pts = []; m = 420; ax = cv.pw * 0.45 * (0.7 + 0.3 * st["energy"] + 0.1 * st["kick"]); ay = cv.ph * 0.45
+    for k in range(m + 1):
+        t = 2 * math.pi * k / m
+        pts.append((cx + math.sin(fa * t + st["lj"]) * ax, cy + math.sin(fb * t) * ay))
+    trail.append(pts)
+    flow = st["t"] * 0.25
+    for age, p in enumerate(trail):
+        fadek = 0.35 + 0.65 * (age + 1) / len(trail); L = len(p) - 1
+        for k in range(L):
+            hue = 0.5 + 0.5 * math.sin(2 * math.pi * (k / L + flow))   # gradient travels along the line
+            cv.line(p[k][0], p[k][1], p[k + 1][0], p[k + 1][1], fadek * (0.25 + 0.75 * hue))
+    cv.blit(g, pal)
+
+def mode_ridges(g, vals, peaks, pal, st):
+    """'Unknown Pleasures' ridge lines: spectrum history scrolls away into the distance,
+    front lines hide the ones behind them."""
+    cv = Canvas(g.w, g.h); pw, ph = cv.pw, cv.ph
+    hist = st.setdefault("ridge", deque(maxlen=12))
+    st["ridge_acc"] = st.get("ridge_acc", 0.0) + st["dt"]
+    if st["ridge_acc"] >= 1 / 12 or not hist:
+        st["ridge_acc"] = 0.0
+        hist.appendleft(resample([band_at(vals, abs(f * 2 - 1)) for f in (k / 63 for k in range(64))], 64))
+    N = hist.maxlen; spacing = ph * 0.7 / N; amp = ph * 0.3   # >= ~6 dots apart so lines stay separate
+    win = st.get("ridge_win")
+    if not win or len(win) != pw:
+        win = [math.sin(math.pi * x / max(1, pw - 1)) ** 2 for x in range(pw)]; st["ridge_win"] = win
+    occl = [ph] * pw
+    for i, p in enumerate(hist):                      # newest (front, bottom) first
+        base = ph - 3 - i * spacing; scale = amp * (1 - i / N * 0.45)
+        inten = max(0.12, 1 - i / N)
+        m = len(p) - 1; prev = None
+        for x in range(pw):
+            fx = x / max(1, pw - 1) * m; k = int(fx); fr = fx - k
+            v = p[k] * (1 - fr) + p[min(m, k + 1)] * fr
+            y = base - v * scale * win[x]
+            vis = y < occl[x]
+            if vis:
+                cv.dot(x, y, inten * (0.5 + 0.5 * v))
+                # keep steep slopes continuous, but only between two VISIBLE neighbours
+                # (filling from hidden points is what turned the ridges into a solid block)
+                if prev is not None and abs(y - prev) > 1:
+                    yy, end = (y + 1, prev) if y < prev else (prev + 1, y)
+                    while yy < end and yy < occl[x]: cv.dot(x, yy, inten * 0.6); yy += 1
+                occl[x] = y
+            prev = y if vis else None
+    cv.blit(g, pal)
+
+def mode_galaxy(g, vals, peaks, pal, st):
+    """Spiral galaxy: stars orbit (inner ones faster), arms swell with their frequency band,
+    the whole thing puffs out on every kick."""
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2; R = min(cx, cy) * 0.95
+    stars = st.get("galaxy")
+    if not stars:
+        stars = []
+        for _ in range(700):
+            r = random.random() ** 0.6; arm = random.randrange(3)
+            stars.append([r, arm * 2 * math.pi / 3 + r * 5.0 + random.gauss(0, 0.25), random.random()])
+        st["galaxy"] = stars
+    spin = st["dt"] * (0.25 + 2.0 * st["energy"]); puff = 1 + 0.18 * st["kick"]
+    for s in stars:
+        r, a = s[0], s[1]
+        s[1] = a + spin / (0.25 + r)
+        band = band_at(vals, r)
+        rr = R * r * puff * (1 + 0.25 * band)
+        cv.dot(cx + math.cos(s[1]) * rr * 1.6, cy + math.sin(s[1]) * rr, min(1.0, 0.2 + 0.8 * band + 0.3 * s[2] * (1 - r)))
+    core = R * 0.08 * (1 + st["bass"])
+    for k in range(40):
+        a = 2 * math.pi * k / 40; cv.dot(cx + math.cos(a) * core * 1.6, cy + math.sin(a) * core, 1.0)
+    cv.blit(g, pal)
+
+_HEART_MASK = {}
+def _heart_mask(f):
+    """dot offsets inside a filled heart of size f (cached: the beat only changes f a little)"""
+    if f not in _HEART_MASK:
+        R = int(f * 13 * 1.3) + 1; pts = []
+        for dy in range(-R, R + 1):
+            for dx in range(-R, R + 1):
+                X = dx / (f * 13); Y = -dy / (f * 13) + 0.15
+                if (X * X + Y * Y - 1) ** 3 - X * X * Y ** 3 <= 0: pts.append((dx, dy))
+        if len(_HEART_MASK) > 60: _HEART_MASK.clear()
+        _HEART_MASK[f] = pts
+    return _HEART_MASK[f]
+
+_HEART_CELLS = {}
+def fill_heart(cv, cx, cy, f, inten):
+    """filled heart, written a whole braille cell (8 dots) at a time - much faster than dot()"""
+    ix, iy = int(cx), int(cy)
+    key = (f, ix & 1, iy & 3)
+    if key not in _HEART_CELLS:
+        cells = {}
+        for dx, dy in _heart_mask(f):
+            x, y = (ix & 1) + dx, (iy & 3) + dy
+            k = (y >> 2, x >> 1)
+            cells[k] = cells.get(k, 0) | BMAP[y & 3][x & 1]
+        if len(_HEART_CELLS) > 120: _HEART_CELLS.clear()
+        _HEART_CELLS[key] = list(cells.items())
+    r0, c0 = iy >> 2, ix >> 1
+    for (dr, dc), b in _HEART_CELLS[key]:
+        r, c = r0 + dr, c0 + dc
+        if 0 <= r < cv.h and 0 <= c < cv.w:
+            k = r * cv.w + c
+            cv.bits[k] |= b
+            if inten > cv.inten[k]: cv.inten[k] = inten
+
+_HEART_PTS = {}
+def _heart_pts(key, ts):
+    """points of the heart curve for a list of angles (cached: trig is the slow part)"""
+    if key not in _HEART_PTS:
+        pts = []
+        for t in ts:
+            x = 16 * math.sin(t) ** 3
+            y = -(13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)) - 2.5
+            d = math.hypot(x, y) or 1
+            pts.append((x, y, x / d, y / d))
+        _HEART_PTS[key] = pts
+    return _HEART_PTS[key]
+
+def mode_heart(g, vals, peaks, pal, st):
+    """A big heart: spectrum spikes all around its outline, rings that breathe, and a small
+    filled heart in the middle that beats with the kick drum."""
+    cv = Canvas(g.w, g.h); cx, cy = cv.pw / 2, cv.ph / 2 + cv.ph * 0.03
+    n = len(vals)
+    if not n: return
+    base = min(cv.pw / 44, cv.ph / 40)
+    S = base * (1 + 0.10 * st["kick"] + 0.08 * st["bass"])
+    L = base * 7
+    spk = _heart_pts(("spk", n), [sg * math.pi * (i + 0.5) / n for i in range(n) for sg in (1, -1)])
+    for j, (x, y, ux, uy) in enumerate(spk):                 # spikes: the spectrum, mirrored
+        v = vals[j // 2]
+        px, py = cx + x * S, cy + y * S
+        cv.line(px, py, px + ux * v * L, py + uy * v * L, 0.3 + 0.7 * v)
+        pk = peaks[j // 2] * L + 2
+        cv.dot(px + ux * pk, py + uy * pk, 1.0)
+    for k in range(4):                                       # breathing outline rings
+        sc = S * (1 - 0.2 * k) * (1 + 0.03 * math.sin(st["t"] * 2.2 + k * 1.3))
+        steps = (int(75 * sc) + 80) // 40 * 40
+        ring = _heart_pts(("ring", steps), [2 * math.pi * q / steps for q in range(steps)])
+        it = 0.35 + 0.15 * k + 0.5 * st["kick"] * (k == 0)
+        for x, y, _, _ in ring:
+            cv.dot(cx + x * sc, cy + y * sc, it)
+    f = round(S * 0.42 * (1 + 0.35 * st["kick"]), 1)        # beating heart in the middle
+    fill_heart(cv, cx, cy, f, 0.65 + 0.35 * st["kick"])
+    cv.blit(g, pal)
+
+MODES = [("bars", mode_bars), ("mirror", mode_mirror), ("wave", mode_wave), ("radial", mode_radial),
+         ("tunnel", mode_tunnel), ("ridges", mode_ridges), ("galaxy", mode_galaxy),
+         ("fireworks", mode_fireworks), ("kaleido", mode_kaleido), ("helix", mode_helix), ("lissajous", mode_lissajous),
+         ("heart", mode_heart)]
+
+# ---------------------------------------------------------------- overlays
+class Stars:
+    def __init__(self): self.s = [self.new() for _ in range(140)]
+    def new(self, z=None): return [random.uniform(-1, 1), random.uniform(-1, 1), z or random.uniform(0.1, 1)]
+    def draw(self, g, speed, pal):
+        cx, cy = g.w / 2, g.h / 2
+        for s in self.s:
+            s[2] -= speed
+            if s[2] <= 0.02: s[:] = self.new(1.0)
+            x = cx + s[0] / s[2] * cx; y = cy + s[1] / s[2] * cy
+            r, c = int(y), int(x)
+            if not (0 <= r < g.h and 0 <= c < g.w): s[:] = self.new(1.0); continue
+            if g.ch[r][c] == " ":
+                z = s[2]
+                g.put(r, c, "·" if z > 0.6 else ("•" if z > 0.3 else "✦"),
+                      pal[int((1 - z) * 0.6 * (LEVELS - 1))])
+
+class Particles:
+    CH = "✦*+•·"
+    def __init__(self): self.p = []
+    def burst(self, w, h, power):
+        x = random.uniform(w * 0.1, w * 0.9)
+        for _ in range(int(14 + 30 * power)):
+            a = random.uniform(-math.pi * 0.9, -math.pi * 0.1); sp = random.uniform(15, 45) * (0.6 + power)
+            self.p.append([x, h - 1, math.cos(a) * sp * 1.6, math.sin(a) * sp, 1.0])
+    def draw(self, g, dt, pal):
+        keep = []
+        for p in self.p:
+            p[0] += p[2] * dt; p[1] += p[3] * dt; p[3] += 40 * dt; p[4] -= dt * 0.8
+            if p[4] > 0 and 0 <= p[0] < g.w and p[1] < g.h:
+                keep.append(p)
+                ci = min(len(self.CH) - 1, int((1 - p[4]) * len(self.CH)))
+                g.put(int(p[1]), int(p[0]), self.CH[ci], pal[int(p[4] * (LEVELS - 1))])
+        self.p = keep[-600:]
+
+HEADS = [" o ", "\\o/", "\\o ", " o/", "_o_", " O "]
+BODY = ["/|\\", " | ", " |\\", "/| ", " | ", "<|>"]
+LEGS = ["/ \\", "| |", "/ |", "| \\", "< >", "/ >"]
+
+LOVE_WORDS = re.compile(r"\b(dil|dill?a|pyaa?r|pyaa?re|pyaa?ri|ishq|ishqa|mohabb?at|muhabb?at|love|loving|lover|heart|"
+                        r"hearts|jaan|jaana|jaanam|sanam|prem|dilbar|mehboob|mehbooba|aashiq|ashiq|chahat|husn|"
+                        r"dhadkan|sajna|sajni|mahiya|maahi|mahi|darling|kiss|valentine|amor|baby|beloved|"
+                        r"humsafar|dildaar|dilruba|ishqam|piya|saajan|sajan)\b", re.I)
+
+class Hearts:
+    """Hearts and music notes that float up and sway, and stars that twinkle, in lots of
+    colours (some in the song's own colour). They sit in the background (the visualizer and the
+    lyrics draw over them), come in a little flurry on the beat, and burst out when a lyric
+    line is about love."""
+    COLS = [(255, 92, 138), (255, 45, 85), (255, 150, 205), (255, 209, 102), (190, 120, 255),
+            (110, 200, 255), (120, 255, 190), (255, 140, 66), (255, 255, 255)]
+    NOTE_COLS = [(110, 200, 255), (120, 255, 190), (255, 209, 102), (255, 255, 255), (190, 120, 255)]
+    LOVE_COLS = [(255, 45, 85), (255, 92, 138), (255, 150, 205), (255, 20, 60), (255, 120, 170)]
+    HEARTS = "♥♥♥♡"
+    STARS = "✦✧★⋆✶"
+    NOTES = "♪♫♬"
+
+    def __init__(self):
+        self.p = []; self.acc = {"h": 0.0, "s": 0.0, "n": 0.0}
+
+    def _new(self, w, h, kind, song):
+        q = {"kind": kind, "vx": 0.0, "life": 0.0, "ph": random.uniform(0, 6.3), "drag": 0.0}
+        if kind == "s":
+            q.update(x=random.uniform(0, w - 1), y=random.uniform(0, h - 1), vy=0.0, sway=0.0,
+                     ch=random.choice(self.STARS), col=random.choice(self.COLS), max=random.uniform(1.2, 3.2))
+            return q
+        if kind == "h":
+            col = random.choice(self.COLS[:5] + self.COLS[7:8])
+            if song and random.random() < 0.4: col = mix(song, (255, 255, 255), random.uniform(0.0, 0.4))
+            q.update(ch=random.choice(self.HEARTS), col=col, vy=-random.uniform(2.5, 6.0), max=random.uniform(4.0, 9.0))
+        else:
+            q.update(ch=random.choice(self.NOTES), col=random.choice(self.NOTE_COLS),
+                     vy=-random.uniform(1.5, 3.5), max=random.uniform(5.0, 10.0))
+        q.update(x=random.uniform(1, w - 2), y=h - 1 + random.uniform(0, 2), sway=random.uniform(0.6, 1.6))
+        return q
+
+    def love_burst(self, x0, x1, y0, y1, n=22):
+        """a lyric about love: a shower of hearts flies out of the lyrics"""
+        for _ in range(n):
+            self.p.append({"kind": "h", "x": random.uniform(x0, x1), "y": random.uniform(y0, y1),
+                           "vx": random.uniform(-9, 9), "vy": -random.uniform(3, 10), "drag": 1.6,
+                           "sway": random.uniform(0.3, 1.0), "ph": random.uniform(0, 6.3),
+                           "ch": random.choice("♥♥♥♡"), "col": random.choice(self.LOVE_COLS),
+                           "life": 0.0, "max": random.uniform(2.2, 4.2)})
+
+    def draw(self, g, dt, kick, beat, energy, song=None):
+        W, H = g.w, g.h
+        cap = max(25, min(130, W * H // 80))
+        self.acc["h"] += dt * (1.6 + 4.0 * energy); self.acc["s"] += dt * (3.0 + 5.0 * energy)
+        self.acc["n"] += dt * (0.7 + 2.0 * energy)
+        spawn = {k: int(v) for k, v in self.acc.items()}
+        for k in spawn: self.acc[k] -= spawn[k]
+        if beat: spawn["h"] += random.randint(2, 4); spawn["s"] += random.randint(2, 5); spawn["n"] += random.randint(0, 2)
+        for kind, n in spawn.items():
+            for _ in range(n):
+                if len(self.p) < cap: self.p.append(self._new(W, H, kind, song))
+        alive = []
+        for q in self.p:
+            q["life"] += dt
+            if q["life"] > q["max"]: continue
+            if q["drag"]:                                    # love-burst hearts slow down, then drift up
+                q["vx"] *= math.exp(-dt * q["drag"]); q["vy"] = q["vy"] * math.exp(-dt * q["drag"]) - dt * 1.5
+            q["y"] += q["vy"] * dt
+            q["x"] += q["vx"] * dt + math.sin(q["life"] * q["sway"] * 2 + q["ph"]) * dt * 2.2 * q["sway"]
+            if q["y"] < -1 or not -2 < q["x"] < W + 2: continue
+            alive.append(q)
+            fade = min(1.0, q["life"] / 0.4, (q["max"] - q["life"]) / 1.0)
+            if q["kind"] == "s":                             # twinkle
+                fade *= 0.55 + 0.45 * (0.5 + 0.5 * math.sin(q["life"] * 7 + q["ph"]))
+            a = max(0.0, fade) * (0.75 + 0.25 * kick)
+            c = q["col"]
+            if q["kind"] == "h" and kick > 0.5: c = mix(c, (255, 255, 255), 0.3 * kick)   # pop on the beat
+            g.put(int(q["y"]), int(q["x"]), q["ch"], esc(tuple(v * a for v in c), True))
+        self.p = alive
+
+class Weather:
+    """Seasonal background: snow, flower petals, monsoon rain or autumn leaves ('w' key)."""
+    KINDS = ["auto", "snow", "petals", "rain", "leaves", "off"]
+    SPEC = {   # chars, colours, fall speed (rows/s), sideways drift, sway, density (cells per flake)
+        "snow":   ("❅❆*··•", [(235, 245, 255), (200, 225, 255), (170, 200, 240)], (1.5, 4.5), (-0.5, 0.5), 1.2, 70),
+        "petals": ("✿❀•", [(255, 170, 200), (255, 130, 180), (255, 220, 235), (240, 110, 160)], (1.8, 3.8), (0.8, 3.0), 1.6, 110),
+        "rain":   ("│╎╵'", [(120, 170, 255), (90, 140, 230), (160, 200, 255)], (22, 38), (-1.0, 0.0), 0.0, 45),
+        "leaves": ("❦❧•", [(230, 120, 40), (200, 70, 30), (240, 180, 60), (160, 90, 40)], (1.8, 3.6), (-2.0, 2.0), 2.4, 120),
+    }
+
+    def __init__(self):
+        self.p = []; self.kind = None; self.acc = 0.0
+
+    @staticmethod
+    def season():
+        m = time.localtime().tm_mon
+        return "snow" if m in (12, 1, 2) else "petals" if m in (3, 4, 5) else "rain" if m in (6, 7, 8, 9) else "leaves"
+
+    def draw(self, g, dt, kind):
+        if kind == "off": self.p = []; return
+        kind = self.season() if kind == "auto" else kind
+        if kind != self.kind: self.p = []; self.kind = kind
+        chars, cols, (v0, v1), (d0, d1), sway, dens = self.SPEC[kind]
+        W, H = g.w, g.h
+        want = W * H / dens                                  # flakes on screen
+        self.acc += dt * want * (v0 + v1) / 2 / max(1, H)    # spawn rate keeps that density
+        n = int(self.acc); self.acc -= n
+        for _ in range(min(n, 60)):
+            self.p.append({"x": random.uniform(-W * 0.15, W), "y": -1.0 if self.p else random.uniform(0, H),
+                           "vy": random.uniform(v0, v1), "vx": random.uniform(d0, d1), "ph": random.uniform(0, 6.3),
+                           "ch": random.choice(chars), "col": random.choice(cols), "t": 0.0})
+        alive = []
+        for q in self.p:
+            q["t"] += dt
+            q["y"] += q["vy"] * dt
+            q["x"] += (q["vx"] + math.sin(q["t"] * 1.7 + q["ph"]) * sway) * dt
+            if q["y"] >= H or q["x"] < -W * 0.2 or q["x"] > W + 2: continue
+            alive.append(q)
+            if 0 <= q["x"] < W: g.put(int(q["y"]), int(q["x"]), q["ch"], esc(q["col"]))
+        self.p = alive
+
+class Dancers:
+    def __init__(self): self.pose = [(0, 0, 0)] * 5; self.hop = 0.0
+    def beat(self):
+        self.pose = [(random.randrange(6), random.randrange(6), random.randrange(6)) for _ in self.pose]
+        self.hop = 1.0
+    def draw(self, g, pal, bold):
+        n = len(self.pose); gap = g.w // (n + 1)
+        lift = 1 if self.hop > 0.5 else 0
+        self.hop *= 0.85
+        for k, (h, b, l) in enumerate(self.pose):
+            x = gap * (k + 1) - 1
+            y = g.h - 4 - (lift if k % 2 == 0 else 1 - lift)
+            col = bold[int((k + 1) / (n + 1) * (LEVELS - 1))] if False else WHITE
+            g.text(y, x, HEADS[h], col); g.text(y + 1, x, BODY[b], col); g.text(y + 2, x, LEGS[l], col)
+
+def fmt_t(s):
+    s = int(max(0, s)); return f"{s // 60}:{s % 60:02d}"
+
+def draw_panel(g, np, st, bold, rgbs):
+    if not np.title:
+        lines = ["Nothing playing", "start music in Brave / Spotify / VLC"]
+    else:
+        lines = None
+    W = g.w
+    pw = min(W - 2, 72)
+    if pw < 20: return
+    x0 = (W - pw) // 2; y0 = 1; ph = 6
+    g.fill(y0, x0, ph, pw)
+    # rainbow-chase border
+    per = 2 * (pw + ph)
+    def bcol(k):
+        idx = int(((k / per + st["t"] * 0.25) % 1) * (LEVELS - 1))
+        return bold[min(LEVELS - 1, int(idx * (0.5 + 0.5 * st["kick"])) + int((LEVELS - 1) * 0.5 * st["kick"]) // 2)]
+    k = 0
+    for c in range(pw):
+        top = "╭" if c == 0 else "╮" if c == pw - 1 else "─"
+        bot = "╯" if c == 0 else "╰" if c == pw - 1 else "─"   # drawn right-to-left
+        g.put(y0, x0 + c, top, bcol(k)); g.put(y0 + ph - 1, x0 + pw - 1 - c, bot, bcol(k + pw + ph)); k += 1
+    for r in range(1, ph - 1):
+        g.put(y0 + r, x0 + pw - 1, "│", bcol(pw + r)); g.put(y0 + ph - 1 - r, x0, "│", bcol(2 * pw + ph + r))
+    inner = pw - 4
+    if lines:
+        g.text(y0 + 2, x0 + 2 + (inner - len(lines[0])) // 2, lines[0], WHITE)
+        g.text(y0 + 3, x0 + 2 + (inner - len(lines[1])) // 2, lines[1], GREY)
+        return
+    icon = "▶" if np.status == "Playing" else ("❚❚" if np.status == "Paused" else "■")
+    title = f"♫ {np.title}"
+    tw = text_width(title)
+    if tw > inner:  # long title: page-glide (hold, smooth glide, hold, ... glide back)
+        cells = []
+        for ch in title:
+            cells.append(ch)
+            if cw(ch) == 2: cells.append("")
+        over = len(cells) - inner
+        key = (title, inner)
+        if st.get("pm_key") != key:
+            sched = []; off = 0; page = max(4, int(inner * 0.6))
+            while True:
+                sched += [off] * int(FPS * 1.8)
+                if off >= over: break
+                step = min(page, over - off)
+                sched += [off + d for d in glide_path(step, int(FPS * 0.35))[1:]]
+                off += step
+            sched += [over] * int(FPS * 0.8)
+            sched += [over - d for d in glide_path(over, int(FPS * 0.5))[1:]]   # glide back
+            st["pm_key"] = key; st["pm_sched"] = sched; st["pm_start"] = st["frame"]
+        sched = st["pm_sched"]
+        off = sched[(st["frame"] - st["pm_start"]) % len(sched)]
+        vis = cells[off:off + inner]
+        if vis and vis[0] == "": vis[0] = " "
+        if vis and vis[-1] and cw(vis[-1]) == 2: vis[-1] = " "
+        title, tw = "".join(c for c in vis), inner
+    flash = time.time() - np.changed_at < 1.5
+    tcol = bold[LEVELS - 1] if not flash else (WHITE if int(st["t"] * 8) % 2 else bold[LEVELS // 2])
+    g.text(y0 + 1, x0 + 2 + (inner - tw) // 2, title, tcol)
+    sub = np.artist + (f"  ·  {np.album}" if np.album and np.album != np.title else "")
+    if text_width(sub) > inner: sub = sub[:inner - 1] + "…"
+    g.text(y0 + 2, x0 + 2 + (inner - text_width(sub)) // 2, sub, GREY)
+    pos, ln = np.position(), np.length
+    left, right = f"{icon} {fmt_t(pos)} ", f" {fmt_t(ln)}" if ln else " live"
+    bar_w = inner - len(left) - len(right)
+    g.text(y0 + 4, x0 + 2, left, WHITE)
+    frac = pos / ln if ln else 0
+    knob = int(frac * (bar_w - 1))
+    for c in range(bar_w):
+        if c < knob: g.put(y0 + 4, x0 + 2 + len(left) + c, "━", bold[int(c / max(1, bar_w) * (LEVELS - 1))])
+        elif c == knob: g.put(y0 + 4, x0 + 2 + len(left) + c, "●", WHITE)
+        else: g.put(y0 + 4, x0 + 2 + len(left) + c, "─", DIM)
+    g.text(y0 + 4, x0 + 2 + len(left) + bar_w, right, WHITE)
+    g.text(y0 + ph - 1, x0 + pw - 3 - len(np.player), f" {np.player} ", DIM)
+
+_GLIDE = {}
+def glide_path(D, frames):
+    """Offsets 0..D for a decelerating slide that NEVER moves slower than 1 cell/frame
+    (sub-1-cell speeds = 'move, wait, wait, move' = stutter). Linear deceleration
+    from v0 down to 1 cell/frame, then a dead stop. Cached per distance."""
+    k = (D, frames)
+    if k not in _GLIDE:
+        D = max(0, D); v0 = max(1.0, 2.0 * D / max(1, frames)); path = [0]; pos = 0; i = 0
+        while pos < D:
+            v = max(1, round(v0 * (1 - i / max(1, frames))))
+            pos = min(D, pos + v); path.append(pos); i += 1
+        _GLIDE[k] = path
+    return _GLIDE[k]
+
+def draw_ticker(g, np, st, bold):
+    """Minimal one-line now-playing, right -> left.
+    Terminal text can only move in whole cells, so a slow constant crawl always looks
+    steppy. Instead the text GLIDES: fast slide in from the right (eases into place),
+    holds still to read, then slides out to the left. Fast motion = 1 cell per frame,
+    which looks smooth. Titles longer than the screen get a slow read-scroll while held."""
+    if np.title:
+        icon = "▶" if np.status == "Playing" else ("❚❚" if np.status == "Paused" else "■")
+        tm = f"{fmt_t(np.position())}/{fmt_t(np.length)}" if np.length else fmt_t(np.position())
+        msg = f"♫ {np.title}" + (f"  —  {np.artist}" if np.artist else "") + f"   {icon} {tm}"
+    else:
+        msg = "♫ nothing playing"
+    cells = []                       # one entry per terminal column
+    for ch in msg:
+        cells.append(ch)
+        if cw(ch) == 2: cells.append("")
+    L, W = len(cells), g.w
+    # restart the glide when the track changes
+    key = (np.title, np.artist)
+    if st.get("tk_key") != key:
+        st["tk_key"] = key; st["tk_start"] = st["frame"]
+    over = max(0, L - (W - 2))                       # columns that don't fit
+    target = (W - L) // 2 if not over else 1
+    start = target - over                            # where the read-scroll ends
+    pin = glide_path(W - target, int(FPS * 0.7))     # slide in: fast -> 1 cell/frame -> stop
+    pout = glide_path(start + L, int(FPS * 0.5))     # slide out: reverse = 1 cell/frame -> fast
+    ENTER, EXIT, GAP = len(pin), len(pout), int(FPS * 0.35)
+    # long titles: no slow crawl (steppy) — glide page by page: hold, glide, hold, ...
+    hold_x = []
+    if over:
+        page = max(4, int(W * 0.6)); off = 0
+        while True:
+            hold_x += [target - off] * int(FPS * 1.8)
+            if off >= over: break
+            step = min(page, over - off)
+            hold_x += [target - off - d for d in glide_path(step, int(FPS * 0.35))[1:]]
+            off += step
+        hold_x += [target - over] * int(FPS * 0.6)
+    HOLD = len(hold_x) if over else int(FPS * 7)
+    f = (st["frame"] - st["tk_start"]) % (ENTER + HOLD + EXIT + GAP)
+    if f < ENTER:
+        x = W - pin[f]
+    elif f < ENTER + HOLD:
+        x = hold_x[f - ENTER] if over else target
+    elif f < ENTER + HOLD + EXIT:
+        e = f - ENTER - HOLD                         # reversed decel = accelerate from 1 cell/frame
+        x = start - (pout[-1] - pout[len(pout) - 1 - e])
+    else:
+        x = W                                        # short blank gap
+    g.fill(0, 0, 1, W)
+    for i, ch in enumerate(cells):
+        c = x + i
+        if 0 <= c < W:
+            if ch == "": ch = " " if c == 0 else ch          # half of a wide char at the edge
+            elif cw(ch) == 2 and c == W - 1: ch = " "
+            col = bold[min(LEVELS - 1, int(LEVELS * 0.45 + (LEVELS * 0.55 - 1) * ((i / max(1, L) + st["t"] * 0.3) % 1)))]
+            if ch and ch in "▶❚■": col = WHITE
+            g.put(0, c, ch, col)
+
+# ---------------------------------------------------------------- lyrics view
+def cells_of(s):
+    """text -> one entry per terminal column; combining marks join the previous cell"""
+    cells = []
+    for ch in s:
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            j = len(cells) - 1
+            while j > 0 and cells[j] == "": j -= 1
+            if j >= 0: cells[j] += ch
+            continue
+        cells.append(ch)
+        if cw(ch) == 2: cells.append("")
+    return cells
+
+def wrap_cells(s, width):
+    """word-wrap to rows of at most width columns (each row = a cells list)"""
+    rows, cur = [], []
+    for word in s.split():
+        wc = cells_of(word)
+        while len(wc) > width:                              # one huge word: hard split
+            if cur: rows.append(cur); cur = []
+            rows.append(wc[:width]); wc = wc[width:]
+        if cur and len(cur) + 1 + len(wc) > width: rows.append(cur); cur = []
+        cur = cur + [" "] + wc if cur else wc
+    if cur or not rows: rows.append(cur)
+    return rows
+
+def mix(a, b, f):
+    return tuple(a[k] + (b[k] - a[k]) * f for k in range(3))
+
+def put_cells(g, r, c, cells, col):
+    for i, ch in enumerate(cells):
+        if ch != "": g.put(r, c + i, ch, col)
+        elif 0 <= r < g.h and 0 <= c + i < g.w: g.ch[r][c + i] = ""; g.co[r][c + i] = col
+
+# ---- big pixel text: the terminal can't change font size, so the sung line is drawn with a
+# bitmap font made of half-block characters (one cell = 2 square pixels).  Font data: the
+# public-domain X11 "misc-fixed" 6x10 and 5x8 fonts, ASCII + Latin-1.
+BIGFONT_L = (6, 10, (
+    "0000000000000000000000080808080800080000001414140000000000000014143e143e1414000000081c281c0a1c08"
+    "000000122a1408142a24000000102828102a241a00000008080800000000000000040810101008040000001008040404"
+    "08100000000022143e1422000000000008083e08080000000000000000000c081000000000003e000000000000000000"
+    "0000081c08000002020408102020000000081422222214080000000818280808083e0000001c22020c10203e0000003e"
+    "02040c02221c000000040c14243e04040000003e202c3202221c0000000c10202c32221c0000003e0204040810100000"
+    "001c22221c22221c0000001c22261a02041800000000081c0800081c08000000081c08000c0810000002040810080402"
+    "00000000003e003e0000000000100804020408100000001c2204080800080000001c22262a2c201c000000081422223e"
+    "22220000003c12121c12123c0000001c22202020221c0000003c12121212123c0000003e20203c20203e0000003e2020"
+    "3c2020200000001c22202026221c0000002222223e2222220000001c08080808081c0000000e04040404241800000022"
+    "2428302824220000002020202020203e0000002222362a2222220000002222322a2622220000001c22222222221c0000"
+    "003c22223c2020200000001c222222222a1c0200003c22223c2824220000001c22201c02221c0000003e080808080808"
+    "0000002222222222221c000000222222141414080000002222222a2a3622000000222214081422220000002222140808"
+    "08080000003e02040810203e0000001c10101010101c000000202010080402020000001c04040404041c000000081422"
+    "00000000000000000000000000003e00080400000000000000000000001c021e221e00000020202c3222322c00000000"
+    "001c2220221c00000002021a2622261a00000000001c223e201c0000000c12103c10101000000000001e22221e02221c"
+    "0020202c322222220000000800180808081c00000002000602020212120c00202022243824220000001808080808081c"
+    "0000000000342a2a2a2200000000002c3222222200000000001c2222221c00000000002c3222322c20200000001a2622"
+    "261a02020000002c3220202000000000001c201c023c00000010103c1010120c0000000000222222261a000000000022"
+    "22141408000000000022222a2a140000000000221408142200000000002222261a02221c0000003e0408103e00000006"
+    "0804180408060000000808080808080800000018040806080418000000122a2400000000000000000000000000000000"
+    "000800080808080800000000081e2828281e0800000c12103810122c0000000000221c141c22000000222214083e0808"
+    "080000080808000808080000001c203824120e021c0014000000000000000000001c222a322a221c0000000e12160a00"
+    "1e00000000000009122412090000000000001e0200000000000000001e0000000000001c223a3232221c00003e000000"
+    "00000000000000081408000000000000000008083e08083e00000c1204081e00000000001c020c021c00000000000408"
+    "0000000000000000000000222222322c2000001e3a3a1a0a0a0a00000000000008000000000000000000000000000408"
+    "081808081c0000000000000c12120c001e00000000000024120912240000103010103903050f0100103010103a050102"
+    "07003008100832060a1e0200000800080810221c000010081c22223e2222000004081c22223e2222000008141c22223e"
+    "22220000122c1c22223e2222000014001c22223e2222000008141c22223e22220000000f1424273c24270000001c2220"
+    "2020221c0810103e20203c20203e0000043e20203c20203e0000083e20203c20203e0000143e20203c20203e00001008"
+    "1c080808081c000004081c080808081c000008141c080808081c000014001c080808081c0000003c12123a12123c0000"
+    "0a1422322a262222000010081c222222221c000004081c222222221c000008141c222222221c00000a141c222222221c"
+    "000014001c222222221c000000000022140814220000001c26262a32321c0000100822222222221c0000040822222222"
+    "221c0000081400222222221c0000140022222222221c00000408222214080808000000203c223c2020200000001c2224"
+    "2824222c00001008001c021e221e00000408001c021e221e00000814001c021e221e00000a14001c021e221e00000014"
+    "001c021e221e00000814081c021e221e00000000001e051f241f00000000001c2220221c08101008001c223e201c0000"
+    "0408001c223e201c00000814001c223e201c00000014001c223e201c0000100800180808081c0000081000180808081c"
+    "0000081400180808081c0000001400180808081c000000300c1c2222221c00000a14002c3222222200001008001c2222"
+    "221c00000408001c2222221c00000814001c2222221c00000a14001c2222221c00000014001c2222221c000000000800"
+    "3e00080000000000001e262a323c0000100800222222261a0000040800222222261a0000081400222222261a00000014"
+    "00222222261a00000004082222261a02221c0000203c2222223c20200014002222261a02221c"
+))
+BIGFONT_M = (5, 8, (
+    "00000000000000000004040404000400000a0a0a000000000a0a1f0a1f0a0a00040e140e050e040000080a040a020000"
+    "0814140814140a000004040400000000000408080808040000080404040408000000120c1e0c1200000004041f040400"
+    "0000000000060408000000001e0000000000000000040e04000202040810100000040a0a0a0a040000040c0404040e00"
+    "000c12020c101e00001e040c02120c0000040c141e040400001e101c02120c00000c101c12120c00001e020404080800"
+    "000c120c12120c00000c12120e020c0000000c0c000c0c00000006060006040800020408080402000000001e001e0000"
+    "000804020204080000040a02040004000609131515120806000c12121e121200001c121c12121c00000c121010120c00"
+    "001c121212121c00001e101c10101e00001e101c10101000000c121016120c000012121e12121200000e040404040e00"
+    "000e04040414080000121418141412000010101010101e0000121e1e1212120000121a1e16161200000c121212120c00"
+    "001c12121c101000000c12121a160c02001c12121c121200000c120804120c00000e0404040404000012121212120c00"
+    "00121212120c0c00001212121e1e12000012120c0c1212000011110a04040400001e020408101e00000e080808080e00"
+    "0010100804020200000e020202020e0000040a0000000000000000000000001e00080400000000000000000e12120e00"
+    "0010101c12121c0000000006080806000002020e12120e000000000c16180c0000040a081c0808000000000c120e020c"
+    "0010101c121212000004000c04040e000002000202020a04001010121c121200000c040404040e000000001a15151500"
+    "0000001c121212000000000c12120c000000001c121c10100000000e120e0202000000141a101000000000060c020c00"
+    "0008081c080a04000000001212120e000000000a0a0a04000000001115150a00000000120c0c120000000012120e120c"
+    "0000001e04081e00060804180408060000040404040404001804080608041800000a1400000000000000000000000000"
+    "00040004040404000000040e14140e0400040a1c080a14000000110e0a0e110000110a1f041f04000404040004040400"
+    "0e101c120e021c00000a000000000000000e151919150e00060a06000e0000000000000a140a0000000000000e020200"
+    "000000000e000000000e1d1b1d1b0e00000e00000000000000040a04000000000000040e04000e00040a02040e000000"
+    "0c020c020c00000000040800000000000000001212121c10000f1d1d0d05050000000000040000000000000000000408"
+    "040c04040e000000040a04000e000000000000140a140000101010140c1e04001010141a02040e001008100c141e0400"
+    "00040004080a040008040c121e12120004080c121e1212000c120c121e1212000a140c121e12120012000c121e121200"
+    "0c120c121e121200000e14141e141600000c121010120c0808041e101c101e0004081e101c101e000c121e101c101e00"
+    "12001e101c101e0008040e0404040e0002040e0404040e00040a0e0404040e000a000e0404040e00000e091d09090e00"
+    "0a14121a1612120008040c1212120c0004080c1212120c000c120c1212120c000a140c1212120c0012000c1212120c00"
+    "000000000a040a00000e16161a1a1c000804121212120c000408121212120c000c12121212120c001200121212120c00"
+    "0204110a0404040000101c12121c1000000c1214141214000804000e12120e000408000e12120e00040a000e12120e00"
+    "0a14000e12120e00000a000e12120e000c120c0e12120e000000001e0d160f0000000006080806040804000c16180c00"
+    "0408000c16180c000c12000c16180c00000a000c16180c000804000c04040e000204000c04040e00040a000c04040e00"
+    "000a000c04040e00140814020e120c000a14001c121212000804000c12120c000408000c12120c000c12000c12120c00"
+    "0a14000c12120c000012000c12120c00000004000e0004000000000e161a1c000804001212120e000408001212120e00"
+    "0c12001212120e000012001212120e0004080012120e120c0010101c121c101000120012120e120c"
+))
+_BIG_CHARS = [chr(c) for c in list(range(32, 127)) + list(range(160, 256))]
+_BIG_CACHE = {}
+_FOLD = {"‘": "'", "’": "'", "‚": ",", "“": '"', "”": '"', "„": '"', "–": "-", "—": "-",
+         "…": "...", "′": "'", "″": '"', "​": "", " ": " ", " ": " "}
+
+def big_font(spec):
+    if spec[0:2] not in _BIG_CACHE:
+        w, h, hexs = spec; blob = "".join(hexs); per = 2 * h
+        _BIG_CACHE[spec[0:2]] = {ch: [int(blob[i * per + 2 * y:i * per + 2 * y + 2], 16) for y in range(h)]
+                                 for i, ch in enumerate(_BIG_CHARS)}
+    return _BIG_CACHE[spec[0:2]]
+
+def big_text(s, font):
+    """s folded to what the pixel font can draw, or None (e.g. Hindi / Japanese script)"""
+    out = []
+    for ch in s:
+        ch = _FOLD.get(ch, ch)
+        if all(c in font for c in ch): out.append(ch); continue
+        base = "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+        if base and all(c in font for c in base): out.append(base)
+        else: return None
+    return "".join(out)
+
+def big_rows(s, spec, font):
+    """one line of text -> terminal rows of ▀ ▄ █"""
+    w, h = spec[0], spec[1]
+    bits = [[0] * (w * len(s)) for _ in range(h + h % 2)]
+    for i, ch in enumerate(s):
+        for y, row in enumerate(font[ch]):
+            for x in range(w):
+                if row >> (w - 1 - x) & 1: bits[y][i * w + x] = 1
+    rows = ["".join(" ▀▄█"[bits[y][x] | bits[y + 1][x] << 1] for x in range(w * len(s)))
+            for y in range(0, len(bits), 2)]
+    while rows and not rows[-1].strip(): rows.pop()          # no descender in this line
+    return rows
+
+def big_layout(st, text, width):
+    """text -> (rows, segment widths) for the big pixel font, or None when it can't be drawn
+    big.  rows = [(half-block row, segment index or -1 for a spacer)]; one segment per
+    wrapped line of text (used for the karaoke fill).  6x10 font, or 5x8 when narrower."""
+    k = ("big", text, width)
+    cache = st.setdefault("ly_bigc", {})
+    if k not in cache:
+        res = None
+        for spec, need in ((BIGFONT_L, 26), (BIGFONT_M, 18)):
+            cpr = width // spec[0]
+            if cpr < need: continue
+            font = big_font(spec); s = big_text(text, font)
+            if s is None: break
+            rows, segs = [], []
+            for rc in wrap_cells(s, cpr):
+                seg = "".join(rc).rstrip()
+                if rows: rows.append(("", -1))
+                rows += [(r, len(segs)) for r in big_rows(seg, spec, font)]
+                segs.append(len(seg) * spec[0])
+            res = (rows, segs)
+            break
+        if len(cache) > 400: cache.clear()
+        cache[k] = res
+    return cache[k]
+
+def line_fill(ly, i, t):
+    """0..1: how much of lyric line i has been sung (line timing only, so the length of the
+    sweep is estimated from the line length and the gap to the next line)"""
+    t0 = ly.lines[i][0]
+    t1 = ly.lines[i + 1][0] if i + 1 < len(ly.lines) else t0 + 6
+    dur = max(0.6, min((t1 - t0) * 0.92, 1.5 + 0.13 * len(ly.lines[i][1])))
+    return max(0.0, min(1.0, (t + ly.offset - t0) / dur))
+
+def put_text(g, r, c, cells, col):
+    """text with only its own cells (plus a 1-column margin) cleared, so the visualizer stays
+    visible all around the words but never runs through them.  col: escape string, or a
+    function column -> escape string"""
+    if cells: g.fill(r, c - 1, 1, len(cells) + 2)
+    if not callable(col): put_cells(g, r, c, cells, col); return
+    for i, ch in enumerate(cells):
+        if ch != "": g.put(r, c + i, ch, col(i))
+        elif 0 <= r < g.h and 0 <= c + i < g.w: g.ch[r][c + i] = ""; g.co[r][c + i] = col(i)
+
+def put_big(g, r, c, row, col):
+    """a half-block row; only the stretch actually inked is cleared behind it.
+    col: escape string, or a function column -> escape string"""
+    s = row.rstrip(); l = len(s) - len(s.lstrip())
+    if not s.strip(): return
+    g.fill(r, c + l - 1, 1, len(s) - l + 2)
+    for i, ch in enumerate(s):
+        if ch != " ": g.put(r, c + i, ch, col(i) if callable(col) else col)
+
+def karaoke_cols(st, accent):
+    """(sung colour, not-yet-sung colour) for the current line; both pulse on the beat"""
+    kick = st.get("kick", 0.0)
+    sung = mix((255, 255, 255), accent, 0.12 * kick) if accent else (255, 255, 255)
+    sung = tuple(v * (0.82 + 0.18 * kick) for v in sung)
+    todo = mix(accent or (150, 150, 165), (95, 95, 110), 0.35)
+    todo = tuple(v * (0.85 + 0.15 * kick) for v in todo)
+    return sung, todo
+
+def lyric_wraps(st, ly, width):
+    """normal-size wrapped rows per lyric line, cached per song and width"""
+    key = (ly.key, width, len(ly.lines), len(ly.plain), id(ly.lines), id(ly.plain))
+    if st.get("ly_lay_key") != key:
+        if ly.lines: wraps = [wrap_cells(s, width) if s else [None] for _, s in ly.lines]
+        else: wraps = [wrap_cells(s, width) if s.strip() else [[]] for s in ly.plain]
+        st["ly_lay_key"] = key; st["ly_wraps"] = wraps; st["ly_y"] = None
+    return st["ly_wraps"]
+
+def draw_lyrics_card(g, np, ly, st, rgbs, top):
+    """Spotify-style lyrics floating over the visualizer (no background box): the sung line big,
+    filling with colour as it is sung and pulsing on the beat; sung lines soft grey, upcoming
+    lines in the song's colour (from Spotify) or the theme's; scrolls smoothly."""
+    W, H = g.w, g.h
+    cwid = min(W - 4, max(36, int(W * (0.82 if st.get("big") else 0.62))), 180 if st.get("big") else 96)
+    x0 = (W - cwid) // 2; y0 = top; ch_ = H - 1 - y0
+    if cwid < 24 or ch_ < 6: return False
+    pad = 3; inner = cwid - 2 * pad; iy0 = y0 + 1; ih = ch_ - 2
+    black, white = (0, 0, 0), (255, 255, 255)
+    accent = st.get("accent")
+    tint = accent or rgbs[int(len(rgbs) * 0.7)]
+    past = (175, 175, 185)
+    future = mix(tint, (115, 115, 125), 0.45 if accent else 0.55)
+    if ly.status or not (ly.lines or ly.plain):
+        msg = wrap_cells(ly.status or ("no lyrics" if np.title else "nothing playing"), inner)[:3]
+        y = y0 + (ch_ - len(msg)) // 3
+        for i, rc in enumerate(msg):
+            put_text(g, y + i, x0 + (cwid - len(rc)) // 2, rc, esc(past, True))
+        return True
+    t = np.position()
+    wraps = lyric_wraps(st, ly, inner)
+    synced = bool(ly.lines)
+    cur = min(ly.index(t), len(ly.lines) - 1) if synced else -2
+    # flat list of screen rows: (item, kind, payload, segment); the sung line is drawn big
+    rows, top_of = [], []
+    big = None
+    for i, wr in enumerate(wraps):
+        top_of.append(len(rows))
+        b = (big_layout(st, ly.lines[i][1], inner) if synced and i == cur and st.get("big")
+             and ly.lines[i][1] else None)
+        if b:
+            big = b
+            rows.append((i, "blank", None, -1))
+            rows += [(i, "big", r, seg) for r, seg in b[0]]
+            rows.append((i, "blank", None, -1))
+        else:
+            rows += [(i, "gap" if rc is None else "text", rc, j) for j, rc in enumerate(wr)]
+        if synced: rows.append((i, "blank", None, -1))
+    if synced:
+        target = top_of[max(0, cur)] - int(ih * 0.30)
+    else:                                                    # unsynced: scroll with the song
+        frac = t / np.length if np.length else 0
+        target = frac * max(0, len(rows) - ih * 0.6) - ih * 0.2
+    if st.get("ly_y") is None: st["ly_y"] = float(target)
+    st["ly_y"] += (target - st["ly_y"]) * (1 - math.exp(-st["dt"] * 9))
+    off = int(round(st["ly_y"]))
+    if not synced: future = past = (200, 200, 210)
+    # karaoke fill of the current line
+    fill = line_fill(ly, cur, t) if synced and cur >= 0 and ly.lines[cur][1] else 0.0
+    sung_c, todo_c = karaoke_cols(st, accent)
+    e_sung, e_todo = esc(sung_c, True), esc(todo_c, True)
+    if big:
+        segs = big[1]; done = fill * sum(segs); seg_x = [sum(segs[:j]) for j in range(len(segs))]
+        big_w = max(len(r.rstrip()) for r, _ in big[0])
+    else:
+        cur_cells = [len(rc) for rc in wraps[cur]] if synced and cur >= 0 and wraps[cur][0] is not None else []
+        done = fill * sum(cur_cells); seg_x = [sum(cur_cells[:j]) for j in range(len(cur_cells))]
+    for k in range(ih):
+        i = off + k
+        if not 0 <= i < len(rows): continue
+        item, kind, rc, seg = rows[i]
+        if kind == "blank" or (kind == "text" and not rc): continue
+        if not synced: fg, bold = past, False
+        elif item == cur: fg, bold = white, True
+        elif item < cur: fg, bold = past, False
+        else: fg, bold = future, False
+        edge = min(k, ih - 1 - k)                           # soft fade at the top / bottom edge
+        if edge < 2 and item != cur: fg = mix(fg, black, 0.55 - 0.25 * edge)
+        if kind == "big":                                    # clear the whole block: no bars between rows
+            g.fill(iy0 + k, x0 + pad - 1, 1, big_w + 2)
+            if seg >= 0:
+                put_big(g, iy0 + k, x0 + pad, rc, lambda x, b=seg_x[seg]: e_sung if b + x < done else e_todo)
+            continue
+        if kind == "gap":                                    # instrumental break: ● ● ● fill up
+            t0 = ly.lines[item][0]
+            t1 = ly.lines[item + 1][0] if item + 1 < len(ly.lines) else t0 + 8
+            fr = (t + ly.offset - t0) / max(0.1, t1 - t0) if item == cur else (1 if item < cur else 0)
+            g.fill(iy0 + k, x0 + pad - 1, 1, 9)
+            for d in range(3):
+                lit = max(0.0, min(1.0, fr * 3 - d))
+                dc = mix((70, 70, 80), mix(white, tint, 0.3 * st.get("kick", 0)), lit) if item == cur else fg
+                g.put(iy0 + k, x0 + pad + d * 3, "●", esc(dc, True))
+            continue
+        if synced and item == cur and seg < len(seg_x):     # normal-size current line: fill too
+            base = seg_x[seg]
+            put_text(g, iy0 + k, x0 + pad, rc, lambda x, b=base: e_sung if b + x < done else e_todo)
+            continue
+        put_text(g, iy0 + k, x0 + pad, rc, esc(fg, bold))
+    note = ("" if synced else "not synced · ") + f"lyrics: {ly.src}" + (" · romanized" if ly.orig and ly.roman else "")
+    if ly.note: note = f"{ly.note} · {note}"
+    if ly.offset: note += f" · sync {ly.offset:+.2f}s"
+    put_text(g, y0 + ch_ - 1, max(x0, x0 + cwid - 2 - len(note)), cells_of(note)[:cwid], DIM)
+    return True
+
+def draw_lyrics_line(g, np, ly, st, bold):
+    """Karaoke strip: the sung line (big, filling with colour) with the next one under it."""
+    W, H = g.w, g.h
+    if not ly.lines:
+        msg = ly.status or ("not synced: press l for the full view" if ly.plain else "")
+        if msg:
+            rc = cells_of(msg)[:W - 2]; x = (W - len(rc)) // 2
+            g.fill(H - 3, x - 1, 1, len(rc) + 2); put_cells(g, H - 3, x, rc, GREY)
+        return
+    t = np.position()
+    i = min(ly.index(t), len(ly.lines) - 1)
+    cur = ly.lines[i][1] if i >= 0 else ""
+    nxt = next((s for _, s in ly.lines[i + 1:] if s), "")
+    nrow = wrap_cells(nxt, W - 6)[0]
+    accent = st.get("accent") or None
+    sung_c, todo_c = karaoke_cols(st, accent or tuple(int(v) for v in hexrgb("#ffd36e")))
+    e_sung, e_todo = esc(sung_c, True), esc(todo_c, True)
+    fill = line_fill(ly, i, t) if cur else 0.0
+    big = big_layout(st, cur, W - 8) if cur and st.get("big") else None
+    if big and len(big[0]) <= max(5, H // 3):
+        rows, segs = big; done = fill * sum(segs); seg_x = [sum(segs[:j]) for j in range(len(segs))]
+        y = H - 3 - len(rows)
+        bw = max(len(r.rstrip()) for r, _ in rows)          # one x for the whole block, or rows shear
+        g.fill(y, (W - bw) // 2 - 2, len(rows), bw + 4)
+        for r, seg in rows:
+            if seg >= 0:
+                put_big(g, y, (W - bw) // 2, r, lambda x, b=seg_x[seg]: e_sung if b + x < done else e_todo)
+            y += 1
+        x = (W - len(nrow)) // 2; g.fill(H - 2, x - 2, 1, len(nrow) + 4); put_cells(g, H - 2, x, nrow, GREY)
+        return
+    cur_rows = wrap_cells(cur, W - 6)[-2:] if cur else [cells_of("● ● ●")]
+    total = sum(len(r) for r in cur_rows); done = fill * total; base = 0
+    y = H - 2 - len(cur_rows) - 1
+    for rc in cur_rows:
+        x = (W - len(rc)) // 2
+        put_text(g, y, x, rc, (lambda c, b=base: e_sung if b + c < done else e_todo) if cur else bold[LEVELS - 1])
+        base += len(rc); y += 1
+    x = (W - len(nrow)) // 2; g.fill(y, x - 2, 1, len(nrow) + 4); put_cells(g, y, x, nrow, GREY)
+
+HELP = ["p  play / pause    d  next song    a  previous song",
+        "x  info full/ticker/off      m ← →  mode (last = auto)",
+        "t  theme (last = auto)   f  particles   s  stars   g  dancers",
+        "v  hearts, notes & sparkles    w  weather: auto / snow / petals / rain / leaves / off",
+        "o  player: auto / Spotify / Brave …   + -  gain",
+        "l  lyrics: full / karaoke line / off    [ ]  lyrics sync",
+        "z  big lyrics text on / off   r  Hindi etc.: Latin / original",
+        "h  help           q  quit"]
+
+def draw_box(g, lines, col):
+    w = max(len(l) for l in lines) + 4; h = len(lines) + 2
+    x0 = (g.w - w) // 2; y0 = (g.h - h) // 2
+    g.fill(y0, x0, h, w)
+    g.text(y0, x0, "╭" + "─" * (w - 2) + "╮", col); g.text(y0 + h - 1, x0, "╰" + "─" * (w - 2) + "╯", col)
+    for i, l in enumerate(lines):
+        g.put(y0 + 1 + i, x0, "│", col); g.put(y0 + 1 + i, x0 + w - 1, "│", col)
+        g.text(y0 + 1 + i, x0 + 2, l, WHITE)
+
+# ---------------------------------------------------------------- settings
+SETTINGS_FILE = os.path.expanduser("~/.config/cava-plus/settings.json")
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as f: d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def save_settings(d):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w") as f: json.dump(d, f, indent=1)
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError:
+        pass
+
+def brighten(c, top=235, white=0.22):
+    """a colour lifted to full brightness (Spotify's song colours are dark backgrounds)"""
+    k = top / max(1.0, max(c)); c = tuple(min(255, v * k) for v in c)
+    return mix(c, (255, 255, 255), white)
+
+# ---------------------------------------------------------------- main
+def main():
+    if not sys.stdin.isatty():
+        sys.exit("cava-plus needs a terminal")
+    fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
+    global NP
+    cava = Cava(); np = NowPlaying(); NP = np; lyr = Lyrics()
+    st = {"frame": 0, "t": 0.0, "kick": 0.0, "bass": 0.0, "trail": deque(maxlen=5),
+          "dt": 0.0, "beat": False, "energy": 0.0}
+    mode, theme = 0, 0
+    theme_active, theme_since = 0, time.time()   # theme_active = palette shown (also in AUTO)
+    fade = None; last_rgbs = None; smooth = []
+    NM = len(MODES) + 1            # last slot = AUTO cycle
+    auto_i, auto_since = 0, time.time()
+    AUTO_MIN, AUTO_MAX = 15.0, 22.0  # switch on a beat after 15s, forced by 22s
+    show = {"info": 0, "particles": True, "stars": True, "dancers": False, "help": False, "hearts": True,
+            "big": True, "lyrics": 1}
+    gain = 1.0; toast = ("", 0.0); weather = 0           # Weather.KINDS index: 0 = auto (season)
+    # remembered settings (~/.config/cava-plus/settings.json), saved on every key press and on quit
+    cfg = load_settings()
+    mode_names, theme_names = [m[0] for m in MODES] + ["auto"], THEME_NAMES + ["auto"]
+    if cfg.get("mode") in mode_names:
+        mode = mode_names.index(cfg["mode"])
+        if mode < len(MODES): auto_i = mode
+    if cfg.get("theme") in theme_names:
+        theme = theme_names.index(cfg["theme"]); theme_active = theme if theme < len(THEME_NAMES) else 0
+    for k_, v_ in (cfg.get("show") or {}).items():
+        if k_ in show and k_ != "help" and type(v_) is type(show[k_]): show[k_] = v_
+    show["info"] %= 3; show["lyrics"] %= 3
+    if isinstance(cfg.get("gain"), (int, float)): gain = max(0.25, min(4.0, float(cfg["gain"])))
+    if cfg.get("weather") in Weather.KINDS: weather = Weather.KINDS.index(cfg["weather"])
+    if isinstance(cfg.get("roman"), bool): lyr.roman = cfg["roman"]
+    env_ly = os.environ.get("CAVA_PLUS_LYRICS", "").lower()
+    if env_ly in ("off", "full", "line"): show["lyrics"] = {"off": 0, "full": 1, "line": 2}[env_ly]
+    def snapshot():
+        return {"mode": mode_names[mode], "theme": theme_names[theme], "gain": round(gain, 3),
+                "weather": Weather.KINDS[weather], "roman": lyr.roman,
+                "show": {k_: v_ for k_, v_ in show.items() if k_ != "help"}}
+    stars, parts, dancers, hearts, sky = Stars(), Particles(), Dancers(), Hearts(), Weather()
+    bass_hist = deque(maxlen=FPS); last_beat = 0.0
+    peaks, peak_v = [], []
+    resized = [True]
+    signal.signal(signal.SIGWINCH, lambda *a: resized.__setitem__(0, True))
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    W = H = 0; nbars = 0
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J"); sys.stdout.flush()
+    tty.setcbreak(fd)
+    try:
+        prev = time.time(); next_t = prev
+        while True:
+            if resized[0]:
+                resized[0] = False
+                W, H = os.get_terminal_size()
+                nb = max(8, min(200, W // 3))
+                if nb != nbars:
+                    nbars = nb; cava.start(nbars); peaks = [0.0] * nbars; peak_v = [0.0] * nbars
+                    st["trail"].clear()
+                sys.stdout.write("\x1b[2J")
+            now = time.time(); dt = min(0.1, now - prev); prev = now; st["t"] += dt; st["frame"] += 1
+            if fade and now - fade[1] > fade[2]: fade = None
+            pal, bold, rgbs = build_palette(THEME_NAMES[theme_active], st["t"], fade)
+            last_rgbs = rgbs
+            raw = [min(1.0, v * gain) for v in cava.get()]
+            if len(raw) != nbars: raw = (raw + [0.0] * nbars)[:nbars]
+            # frame-rate independent easing: fast attack, softer release -> smooth 60 fps motion
+            if len(smooth) != nbars: smooth = list(raw)
+            ka, kr = 1 - math.exp(-dt * 30), 1 - math.exp(-dt * 12)
+            smooth = [s + (r - s) * (ka if r > s else kr) for s, r in zip(smooth, raw)]
+            vals = smooth
+            # peaks
+            for i, v in enumerate(vals):
+                if v >= peaks[i]: peaks[i] = v; peak_v[i] = 0.0
+                else: peak_v[i] += dt * 1.6; peaks[i] = max(v, peaks[i] - peak_v[i] * dt)
+            # beat detection on bass
+            nb_ = max(2, nbars // 8); bass = sum(vals[:nb_]) / nb_
+            st["bass"] = bass
+            avg = sum(bass_hist) / len(bass_hist) if bass_hist else 0
+            bass_hist.append(bass)
+            beat = bass > avg * 1.3 + 0.04 and bass > 0.15 and now - last_beat > 0.2
+            if beat:
+                last_beat = now; st["kick"] = 1.0
+                if show["particles"]: parts.burst(W, H, bass)
+                dancers.beat()
+            st["kick"] *= 0.88
+            energy = sum(vals) / max(1, len(vals))
+            st["dt"], st["beat"], st["energy"] = dt, beat, energy
+            if theme == THEME_AUTO:
+                el = now - theme_since
+                if (el > THEME_MIN and beat) or el > THEME_MAX:
+                    fade = (last_rgbs, now, FADE); theme_since = now
+                    theme_active = (theme_active + 1) % len(THEME_NAMES)
+                    toast = (f"auto theme → {THEME_NAMES[theme_active]}", now)
+
+            g = Grid(W, H)
+            if show["stars"]: stars.draw(g, dt * (0.15 + 2.2 * energy + 1.5 * st["kick"]), pal)
+            # the song's colour (Spotify): eased so it glides from song to song
+            tgt = lyr.colors or (190, 80, 160)
+            SONG_RGB[0] = tuple(a + (b - a) * (1 - math.exp(-dt * 2.5)) for a, b in zip(SONG_RGB[0] or tgt, tgt))
+            st["accent"] = brighten(SONG_RGB[0]) if lyr.colors else None
+            sky.draw(g, dt, Weather.KINDS[weather])
+            if show["hearts"]:
+                hearts.draw(g, dt, st["kick"], beat, energy, st["accent"])
+                if lyr.lines and show["lyrics"]:             # love mode: hearts burst on love lines
+                    li = min(lyr.index(np.position()), len(lyr.lines) - 1)
+                    if li != st.get("love_i"):
+                        st["love_i"] = li
+                        if li >= 0 and LOVE_WORDS.search(romanize(lyr.lines[li][1])):
+                            hearts.love_burst(W * 0.2, W * 0.8, H * 0.3, H * 0.65)
+            if mode == len(MODES):
+                el = now - auto_since
+                if (el > AUTO_MIN and beat) or el > AUTO_MAX:
+                    auto_i = (auto_i + 1) % len(MODES); auto_since = now; st["trail"].clear()
+                    toast = (f"auto → {MODES[auto_i][0]}", now)
+                active = auto_i
+            else:
+                active = mode
+            MODES[active][1](g, vals, peaks, pal, st)
+            if show["particles"]: parts.draw(g, dt, bold)
+            if show["dancers"]: dancers.draw(g, pal, bold)
+            lyr.want(np); st["big"] = show["big"]
+            panel = show["info"] == 0 and W >= 50 and H >= 16
+            if show["lyrics"] == 1:
+                top = 8 if panel else (2 if show["info"] in (0, 1) else 1)
+                if not draw_lyrics_card(g, np, lyr, st, rgbs, top): draw_lyrics_line(g, np, lyr, st, bold)
+            elif show["lyrics"] == 2: draw_lyrics_line(g, np, lyr, st, bold)
+            if panel: draw_panel(g, np, st, bold, rgbs)
+            elif show["info"] in (0, 1): draw_ticker(g, np, st, bold)
+            if show["help"]: draw_box(g, HELP, bold[LEVELS - 1])
+            if now - toast[1] < 1.5:
+                g.text(H - 1, 1, f" {toast[0]} ", bold[LEVELS - 1])
+            sys.stdout.write(g.render()); sys.stdout.flush()
+
+            # input + frame pacing
+            next_t += 1.0 / FPS
+            wait = next_t - time.time()
+            if wait < -0.1: next_t = time.time(); wait = 0.0   # fell behind: resync, don't burst
+            wait = max(0.0, wait)
+            r, _, _ = select.select([fd], [], [], wait)
+            if r:
+                data = os.read(fd, 64).decode(errors="ignore")
+                keys = []
+                i = 0
+                while i < len(data):
+                    if data[i] == "\x1b":
+                        if data[i:i + 3] == "\x1b[C": keys.append("RIGHT"); i += 3; continue
+                        if data[i:i + 3] == "\x1b[D": keys.append("LEFT"); i += 3; continue
+                        if len(data) == 1: keys.append("ESC")
+                        i += 1; continue
+                    keys.append(data[i]); i += 1
+                for k in keys:
+                    if k in ("q", "Q", "ESC"): return
+                    elif k in ("x", "X", "i"):
+                        show["info"] = (show["info"] + 1) % 3
+                        toast = ("song info: " + ["full", "ticker", "off"][show["info"]], now)
+                    elif k in ("m", "RIGHT", "LEFT"):
+                        mode = (mode + (-1 if k == "LEFT" else 1)) % NM
+                        st["trail"].clear()
+                        if mode == len(MODES):
+                            auto_since = now
+                            toast = (f"mode: AUTO-CYCLE (now {MODES[auto_i][0]})", now)
+                        else:
+                            auto_i = mode
+                            toast = (f"mode: {MODES[mode][0]}", now)
+                    elif k in ("t", "T"):
+                        theme = (theme + 1) % (len(THEME_NAMES) + 1)   # last slot = AUTO
+                        fade = (last_rgbs, now, FADE_KEY) if last_rgbs else None
+                        if theme == THEME_AUTO:
+                            theme_since = now
+                            toast = (f"theme: AUTO-CYCLE (now {THEME_NAMES[theme_active]})", now)
+                        else:
+                            theme_active = theme; toast = (f"theme: {THEME_NAMES[theme]}", now)
+                    elif k == "f": show["particles"] = not show["particles"]; toast = (f"particles {'on' if show['particles'] else 'off'}", now)
+                    elif k == "s": show["stars"] = not show["stars"]; toast = (f"starfield {'on' if show['stars'] else 'off'}", now)
+                    elif k in ("w", "W"):
+                        weather = (weather + 1) % len(Weather.KINDS)
+                        wk = Weather.KINDS[weather]
+                        toast = ("weather: " + (f"auto ({Weather.season()})" if wk == "auto" else wk), now)
+                    elif k in ("v", "V"): show["hearts"] = not show["hearts"]; toast = (f"hearts & stars {'on ♥' if show['hearts'] else 'off'}", now)
+                    elif k == "g": show["dancers"] = not show["dancers"]; toast = (f"dancers {'on' if show['dancers'] else 'off'}", now)
+                    elif k == "h": show["help"] = not show["help"]
+                    elif k in ("l", "L"):
+                        show["lyrics"] = (show["lyrics"] + 1) % 3
+                        toast = ("lyrics: " + ["off", "full view", "karaoke line"][show["lyrics"]], now)
+                    elif k in ("r", "R"):
+                        lyr.toggle_roman()
+                        toast = (f"lyrics script: {'Latin letters (romanized)' if lyr.roman else 'original'}", now)
+                    elif k in ("z", "Z"):
+                        show["big"] = not show["big"]; toast = (f"big lyrics {'on' if show['big'] else 'off'}", now)
+                    elif k in ("[", "]"):
+                        lyr.offset += 0.25 if k == "]" else -0.25
+                        toast = (f"lyrics sync {lyr.offset:+.2f}s  ({'earlier' if lyr.offset > 0 else 'later' if lyr.offset < 0 else 'reset'})", now)
+                    elif k == "o": toast = (np.cycle(), now)
+                    elif k in ("p", " "):
+                        ctl("play-pause"); toast = ("pause ❚❚" if np.status == "Playing" else "play ▶", now)
+                    elif k in ("d", "n"): ctl("next"); toast = ("next song ▶▶|", now)
+                    elif k in ("a", "b"): ctl("previous"); toast = ("previous song |◀◀", now)
+                    elif k in ("+", "="): gain = min(4.0, gain * 1.15); toast = (f"gain x{gain:.2f}", now)
+                    elif k in ("-", "_"): gain = max(0.25, gain / 1.15); toast = (f"gain x{gain:.2f}", now)
+                if keys: save_settings(snapshot())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        save_settings(snapshot())
+        cava.stop()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"); sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

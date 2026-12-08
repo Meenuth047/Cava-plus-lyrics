@@ -26,9 +26,8 @@ colour, such as GNOME Terminal, Terminator, Konsole, kitty or Alacritty.
 
 ## What it does
 
-- **22 visual modes:** bars, mirror, wave, radial, tunnel, ridges, galaxy, fireworks, kaleido,
-  helix, lissajous, heart, butterfly, flower, moon, saturn, peacock, lotus, speaker, infinity,
-  ocean and jellyfish, plus auto-cycle
+- **17 visual modes:** bars, mirror, wave, radial, tunnel, ridges, galaxy, fireworks, kaleido,
+  helix, lissajous, heart, butterfly, lotus, infinity, ocean and jellyfish, plus auto-cycle
 - **Synced lyrics:** the line being sung is shown in big letters and fills with colour as it's
   sung
 - **Now playing:** song title, artist and a progress bar, from any player
@@ -84,8 +83,8 @@ To get the same lyrics the Spotify app shows:
 | Heart mode | Karaoke strip | Radial with rain |
 |---|---|---|
 | ![Heart mode](screenshots/heart-mode.png) | ![Karaoke strip](screenshots/karaoke-galaxy.png) | ![Radial mode with rain](screenshots/radial-rain.png) |
-| **Jellyfish** | **Peacock** | **Saturn** |
-| ![Jellyfish mode](screenshots/jellyfish.png) | ![Peacock mode](screenshots/peacock.png) | ![Saturn mode](screenshots/saturn.png) |
+| **Jellyfish** | **Butterflies** | **Lotus** |
+| ![Jellyfish mode](screenshots/jellyfish.png) | ![Butterfly mode](screenshots/butterfly.png) | ![Lotus mode](screenshots/lotus.png) |
 
 <sub>The screenshots use made-up demo lyrics.</sub>
 

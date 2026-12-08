@@ -2,9 +2,8 @@
 """cava-plus — a fancier front-end for cava.
 
 cava does the audio analysis (raw bar output); this script draws everything:
-22 visual modes (bars, mirror, wave, radial, tunnel, ridges, galaxy, fireworks, kaleido,
-helix, lissajous, heart, butterfly, flower, moon, saturn, peacock, lotus, speaker,
-infinity, ocean, jellyfish), synced lyrics (Spotify / lrclib), themes with
+17 visual modes (bars, mirror, wave, radial, tunnel, ridges, galaxy, fireworks, kaleido,
+helix, lissajous, heart, butterfly, lotus, infinity, ocean, jellyfish), synced lyrics (Spotify / lrclib), themes with
 smooth crossfades, beat detection, particles, warp starfield, dancers,
 and a "now playing" panel from playerctl (MPRIS: Brave, Spotify, VLC, ...).
 
@@ -1161,63 +1160,64 @@ def eased(st, key, target, rate):
     v = st.get(key, target); v += (target - v) * (1 - math.exp(-st["dt"] * rate)); st[key] = v
     return v
 
-_BFLY = []
 def mode_butterfly(g, vals, peaks, pal, st):
-    """A butterfly whose wings flap with the beat; the wing pattern glows with the spectrum."""
+    """A flutter of butterflies flying up from the bottom on a slant ( / or \\ ), weaving side to
+    side.  Their wings flap faster and they dart upward on the beat; the wing pattern glows with
+    the spectrum and each leaves a short trail of sparkles."""
     cv = Canvas(g.w, g.h)
     if not vals: return
-    if not _BFLY:
-        for i in range(1600):
-            t = 12 * math.pi * i / 1600
-            e = math.exp(math.cos(t)) - 2 * math.cos(4 * t) - math.sin(t / 12) ** 5
-            _BFLY.append((math.sin(t) * e, -math.cos(t) * e))
-    S = min(cv.pw / 9.5, cv.ph / 8.6)
-    ph_ = st.get("bf_ph", 0.0) + st["dt"] * (2.5 + 7 * st["energy"] + 6 * st["kick"]); st["bf_ph"] = ph_
-    flap = 0.3 + 0.7 * (0.5 + 0.5 * math.cos(ph_))
-    cx = cv.pw / 2; cy = cv.ph / 2 - S * 0.35 + math.sin(st["t"] * 1.3) * cv.ph * 0.02
-    for scale, base in ((1.0, 0.3), (0.62, 0.15)):
-        for x, y in _BFLY:
-            d = min(1.0, math.hypot(x, y) / 4.2)
-            v = band_at(vals, d)
-            cv.dot(cx + x * S * scale * flap, cy + y * S * scale, base + 0.7 * v)
-    for k in range(-1, 2):                                     # body
-        cv.line(cx + k, cy - S * 0.9, cx + k, cy + S * 1.3, 0.9)
-    for sg in (1, -1):                                         # antennae
-        cv.line(cx, cy - S * 0.9, cx + sg * S * 0.6, cy - S * 2.1, 0.7)
-        cv.dot(cx + sg * S * 0.6, cy - S * 2.1, 1.0); cv.dot(cx + sg * S * 0.6 + 1, cy - S * 2.1, 1.0)
-    cv.blit(g, pal)
-
-def mode_flower(g, vals, peaks, pal, st):
-    """A flower: petals open with the bass and close in quiet parts; each petal's length is one
-    slice of the spectrum.  Stem and leaves sway."""
-    cv = Canvas(g.w, g.h)
-    if not vals: return
-    o = eased(st, "fl_open", min(1.0, 0.25 + st["bass"] * 1.6 + 0.3 * st["kick"]), 4)
-    R = min(cv.pw * 0.3, cv.ph * 0.36)
-    cx, cy = cv.pw / 2, cv.ph * 0.42
-    sway = math.sin(st["t"] * 0.9) * R * 0.08
-    # stem and leaves first (behind)
-    for s in range(60):
-        f = s / 60; y = cy + (cv.ph - cy) * f
-        x = cx + sway * (1 - f) + math.sin(f * 3) * R * 0.05
-        cv.dot(x, y, 0.45); cv.dot(x + 1, y, 0.45)
-    for sg, f in ((1, 0.45), (-1, 0.7)):
-        y = cy + (cv.ph - cy) * f
-        petal(cv, cx + sway * (1 - f), y, -math.pi / 2 + sg * (1.0 + 0.1 * math.sin(st["t"])), R * 0.55, R * 0.16, 0.5, 0.3)
-    rot = st["t"] * 0.15; cx += sway
-    n = 10
-    for i in range(n):                                         # outer petals
-        a = rot + 6.2832 * i / n; v = band_at(vals, i / n)
-        L = R * (0.45 + 0.55 * o) * (0.7 + 0.45 * v)
-        petal(cv, cx, cy, a, L, L * 0.3 * (0.6 + 0.4 * o), 0.45 + 0.55 * v)
-    for i in range(n):                                         # inner petals
-        a = rot + 6.2832 * (i + 0.5) / n; v = band_at(vals, 0.5 + i / n / 2)
-        L = R * 0.55 * (0.4 + 0.6 * o) * (0.8 + 0.3 * v)
-        petal(cv, cx, cy, a, L, L * 0.28, 0.6 + 0.4 * v)
-    rc = R * 0.15 * (1 + 0.25 * st["kick"])
-    disk(cv, cx, cy, rc, 0.85 + 0.15 * st["kick"])
-    for i in range(16):                                        # seeds around the centre
-        a = 6.2832 * i / 16 + st["t"]; cv.dot(cx + math.cos(a) * rc * 1.35, cy + math.sin(a) * rc * 1.35, 1.0)
+    W_, H_ = cv.pw, cv.ph; dt = st["dt"]; t = st["t"]
+    want = max(4, min(14, W_ * H_ // 3500))
+    bf = st.setdefault("bf", [])
+    def spawn(start=False):
+        d = random.choice((1, -1)); r = random.uniform(14, 24) * min(1.5, max(0.5, H_ / 180))
+        x = random.uniform(0, W_ * 0.7) if d > 0 else random.uniform(W_ * 0.3, W_)
+        y = random.uniform(H_ * 0.1, H_) if start else H_ + r * 1.5 + random.uniform(0, H_ * 0.5)
+        return {"x": x, "y": y, "r": r, "a": d * random.uniform(0.3, 0.6), "ph": random.uniform(0, 6.3),
+                "wb": random.uniform(0, 6.3), "sp": random.uniform(14, 24), "p": 0.0,
+                "band": random.random(), "trail": []}
+    while len(bf) < want: bf.append(spawn(start="bf_on" not in st))
+    st["bf_on"] = 1
+    alive = []
+    for b in bf:
+        if st["beat"] and random.random() < 0.8: b["p"] = 1.0
+        b["p"] *= math.exp(-dt * 3.0)
+        v = band_at(vals, b["band"]); P = b["p"]
+        b["ph"] += dt * (7 + 10 * st["energy"] + 14 * P)       # wing beat
+        a = b["a"] + 0.35 * math.sin(t * 1.3 + b["wb"])        # weave around the slant
+        spd = b["sp"] * (1 + 1.8 * P + 0.8 * st["energy"])
+        ca, sa = math.cos(a), math.sin(a)
+        b["x"] += sa * spd * dt; b["y"] -= ca * spd * dt
+        r = b["r"]
+        if b["y"] < -r * 3 or b["x"] < -r * 3 or b["x"] > W_ + r * 3: continue
+        alive.append(b)
+        X, Y = b["x"], b["y"]
+        tr = b["trail"]; tr.append((X, Y + r * 0.4))
+        if len(tr) > 26: del tr[0]
+        for k, (tx, ty) in enumerate(tr[:-4:3]):                # sparkle trail
+            cv.dot(tx + math.sin(k * 2.1 + t * 6) * 2, ty, 0.15 + 0.35 * k / len(tr))
+        flap = 0.12 + 0.88 * abs(math.cos(b["ph"]))
+        glow = 0.4 + 0.3 * P
+        def to(u, w): return X + u * ca - w * sa, Y + u * sa + w * ca
+        for sg in (1, -1):                                      # wings: patterned ellipses
+            for (wx, wy, ax, ay, tl, wv) in ((0.5, -0.3, 0.56, 0.36, 0.6, v),
+                                             (0.36, 0.3, 0.34, 0.26, -0.7, band_at(vals, min(1.0, b["band"] + 0.3)))):
+                ct, stl = math.cos(sg * tl), math.sin(sg * tl)
+                for k, f in enumerate((1.0, 0.5)):
+                    n = int(6.3 * r * max(ax, ay) * f) + 6
+                    it = min(1.0, glow + (0.6 if k == 1 else 0.35) * wv)
+                    for q in range(n):
+                        th = 6.2832 * q / n
+                        eu, ew = ax * r * f * math.cos(th), ay * r * f * math.sin(th)
+                        u = (sg * wx * r + eu * ct - ew * stl) * flap
+                        cv.dot(*to(u, wy * r + eu * stl + ew * ct), it)
+        for s in range(-int(r * 0.25), int(r * 0.45)):          # body
+            cv.dot(X - s * sa, Y + s * ca, 0.9)
+        for sg in (1, -1):                                      # antennae
+            u, w = sg * r * 0.22, -r * 0.55
+            hx, hy = X + u * ca - w * sa, Y + u * sa + w * ca
+            cv.line(X - (-r * 0.25) * sa, Y + (-r * 0.25) * ca, hx, hy, 0.6); cv.dot(hx, hy, 1.0)
+    st["bf"] = alive
     cv.blit(g, pal)
 
 def _sky_stars(st, cv, n, key, ymax=1.0):
@@ -1227,99 +1227,6 @@ def _sky_stars(st, cv, n, key, ymax=1.0):
         st["sky_k"] = k
         st["sky"] = [(rnd.uniform(0, cv.pw), rnd.uniform(0, cv.ph * ymax), rnd.random()) for _ in range(n)]
     return st["sky"]
-
-def mode_moon(g, vals, peaks, pal, st):
-    """A glowing crescent moon in a sky of stars that twinkle with the music; now and then a
-    shooting star on the beat."""
-    cv = Canvas(g.w, g.h)
-    if not vals: return
-    R = int(min(cv.pw, cv.ph) * 0.3)
-    cx, cy = cv.pw * 0.5, cv.ph * 0.5
-    ox, oy, r2 = R * 0.45, -R * 0.15, R * 0.9
-    for x, y, f in _sky_stars(st, cv, 70, "moon"):             # stars
-        if (x - cx) ** 2 + (y - cy) ** 2 < (R * 1.5) ** 2: continue
-        v = band_at(vals, f); s = 1 + int(v * 4)
-        cv.dot(x, y, 0.3 + 0.7 * v)
-        if s > 1:
-            for d in range(1, s): cv.dot(x + d, y, 0.5 * v); cv.dot(x - d, y, 0.5 * v); cv.dot(x, y + d, 0.5 * v); cv.dot(x, y - d, 0.5 * v)
-    glow = 0.55 + 0.35 * st["kick"] + 0.1 * st["bass"]
-    fill_mask(cv, cx, cy, "moon", R, lambda dx, dy: dx * dx + dy * dy <= R * R and
-              (dx - ox) ** 2 + (dy - oy) ** 2 > r2 * r2, lambda fy: glow * (0.85 + 0.15 * fy))
-    for k in range(1, 4):                                      # halo that pulses on the kick
-        a = st["kick"] * 0.6 / k
-        if a > 0.05: ring(cv, cx, cy, R * (1 + 0.12 * k), inten=a, skip=lambda x, y: (x - cx - ox) ** 2 + (y - cy - oy) ** 2 < (r2 * 1.1) ** 2)
-    ss = st.setdefault("moon_ss", [])
-    if st["beat"] and random.random() < 0.25:
-        ss.append([random.uniform(cv.pw * 0.1, cv.pw * 0.9), random.uniform(0, cv.ph * 0.3), 0.0])
-    for s in ss:
-        s[2] += st["dt"]; hx, hy = s[0] - s[2] * 260, s[1] + s[2] * 130
-        cv.line(hx, hy, hx + 30, hy - 15, max(0.0, 1 - s[2]))
-    st["moon_ss"] = [s for s in ss if s[2] < 1.0]
-    cv.blit(g, pal)
-
-def mode_saturn(g, vals, peaks, pal, st):
-    """A planet with spectrum rings: they tilt and spin, and the planet pulses on the bass."""
-    cv = Canvas(g.w, g.h)
-    if not vals: return
-    R = int(min(cv.pw * 0.36, cv.ph) * 0.3 * (1 + 0.04 * st["kick"]))
-    cx, cy = cv.pw / 2, cv.ph / 2
-    tilt = 0.28 + 0.05 * math.sin(st["t"] * 0.4); rot = st["t"] * 0.6
-    lean = -0.25 + 0.05 * math.sin(st["t"] * 0.3)
-    cl, sl = math.cos(lean), math.sin(lean)
-    front = []
-    for k in range(7):
-        if k == 2: continue                                    # the gap between rings
-        a = R * (1.35 + 0.12 * k); m = int(6.3 * a)
-        for j in range(m):
-            th = 6.2832 * j / m
-            f = abs(((th + rot) % 6.2832) / 3.1416 - 1)
-            v = band_at(vals, f)
-            r = a * (1 + 0.08 * v)
-            u, w = r * math.cos(th), r * math.sin(th) * tilt
-            x, y = cx + u * cl - w * sl, cy + u * sl + w * cl
-            it = 0.3 + 0.6 * v
-            if math.sin(th) > 0: front.append((x, y, it))      # near half: drawn over the planet
-            elif (x - cx) ** 2 + (y - cy) ** 2 > R * R: cv.dot(x, y, it)
-    t = st["t"]
-    fill_mask(cv, cx, cy, "planet", R, lambda dx, dy: dx * dx + dy * dy <= R * R,
-              lambda fy: 0.4 + 0.18 * math.sin(fy * 9 + t * 0.5) + 0.25 * st["bass"])
-    for x, y, it in front: cv.dot(x, y, min(1.0, it + 0.3))
-    mo = st["t"] * 0.7                                         # a little moon
-    cv.dot(cx + math.cos(mo) * R * 2.6, cy + math.sin(mo) * R * 0.9, 1.0)
-    disk(cv, cx + math.cos(mo) * R * 2.6, cy + math.sin(mo) * R * 0.9, 3, 0.9)
-    cv.blit(g, pal)
-
-def mode_peacock(g, vals, peaks, pal, st):
-    """A peacock tail that fans open with the music, with glowing eye spots on each feather."""
-    cv = Canvas(g.w, g.h)
-    if not vals: return
-    o = eased(st, "pk_open", min(1.0, 0.25 + st["energy"] * 2.2 + 0.35 * st["kick"]), 3)
-    ox, oy = cv.pw / 2, cv.ph * 0.86
-    Lmax = min(cv.ph * 0.8, cv.pw * 0.46)
-    N = 17; half = (0.3 + 0.62 * o) * math.pi / 2
-    for i in range(N):
-        f = i / (N - 1); a = -math.pi / 2 + half * (2 * f - 1)
-        v = band_at(vals, abs(2 * f - 1))
-        L = Lmax * (0.72 + 0.28 * math.sin(math.pi * f)) * (0.88 + 0.2 * v)
-        ux, uy = math.cos(a), math.sin(a)
-        tx, ty = ox + ux * L, oy + uy * L
-        cv.line(ox, oy, tx, ty, 0.3)
-        for s in range(int(L * 0.3), int(L * 0.9), 12):       # barbs
-            bx, by = ox + ux * s, oy + uy * s; bl = 4 + 6 * s / L
-            for sg in (1, -1):
-                ba = a + sg * 2.3
-                cv.line(bx, by, bx + math.cos(ba) * bl, by + math.sin(ba) * bl, 0.25 + 0.3 * v)
-        ex, ey = ox + ux * L * 0.9, oy + uy * L * 0.9          # the eye spot
-        sz = 1 + 0.25 * st["kick"]
-        ring(cv, ex, ey, 9 * sz, 6 * sz, 0.45 + 0.5 * v, a)
-        ring(cv, ex, ey, 6 * sz, 4 * sz, 0.6 + 0.4 * v, a)
-        disk(cv, ex, ey, 2.5 * sz, 0.8 + 0.2 * st["kick"])
-    fill_mask(cv, ox, oy - 6, "pk_body", 14, lambda dx, dy: (dx / 9) ** 2 + (dy / 14) ** 2 <= 1, 0.8)
-    cv.line(ox, oy - 18, ox + 3, oy - 34, 0.9); cv.line(ox + 1, oy - 18, ox + 4, oy - 34, 0.9)
-    disk(cv, ox + 4, oy - 37, 4, 0.95)
-    for k in (-1, 0, 1):                                       # crest
-        cv.line(ox + 4, oy - 40, ox + 4 + k * 4, oy - 48, 0.7); cv.dot(ox + 4 + k * 4, oy - 49, 1.0)
-    cv.blit(g, pal)
 
 def mode_lotus(g, vals, peaks, pal, st):
     """A lotus floating on water: petals open with the bass, ripples spread on the beat."""
@@ -1349,39 +1256,6 @@ def mode_lotus(g, vals, peaks, pal, st):
             L = L0 * lf * (0.6 + 0.4 * o) * (0.85 + 0.25 * v)
             petal(cv, bx, yw, -math.pi / 2 + ang, L, L * 0.3, min(1.0, it * (0.7 + 0.5 * v)), 0.25)
     disk(cv, bx, yw - L0 * 0.1, L0 * 0.07 * (1 + 0.3 * st["kick"]), 0.8)
-    cv.blit(g, pal)
-
-def mode_speaker(g, vals, peaks, pal, st):
-    """A speaker: the cone pumps with the bass, the tweeter with the treble, and sound rings fly
-    out on the beat."""
-    cv = Canvas(g.w, g.h)
-    if not vals: return
-    bh = cv.ph * 0.86; bw = min(cv.pw * 0.42, bh * 0.75)
-    x0, y0 = cv.pw / 2 - bw / 2, cv.ph / 2 - bh / 2
-    cx = cv.pw / 2
-    for x in (x0, x0 + bw):                                    # cabinet
-        cv.line(x, y0, x, y0 + bh, 0.5)
-    for y in (y0, y0 + bh):
-        cv.line(x0, y, x0 + bw, y, 0.5)
-    for sx, sy in ((x0 + 5, y0 + 5), (x0 + bw - 5, y0 + 5), (x0 + 5, y0 + bh - 5), (x0 + bw - 5, y0 + bh - 5)):
-        disk(cv, sx, sy, 1.5, 0.7)
-    pump = eased(st, "spk_p", 0.6 * st["bass"] + 0.5 * st["kick"], 18)
-    treble = sum(vals[len(vals) * 2 // 3:]) / max(1, len(vals) - len(vals) * 2 // 3)
-    R = bw * 0.38; wy = y0 + bh * 0.62
-    ring(cv, cx, wy, R * 1.04, inten=0.6)
-    ring(cv, cx, wy, R * (0.96 + 0.03 * pump), inten=0.7)
-    for k, f in enumerate((0.8, 0.62, 0.46)):
-        ring(cv, cx, wy, R * f * (1 + 0.1 * pump * (k + 1)), inten=0.45 + 0.4 * pump)
-    disk(cv, cx, wy, R * 0.25 * (1 + 0.3 * pump), 0.7 + 0.3 * pump)
-    ty = y0 + bh * 0.2; tr = R * 0.2 * (1 + 0.5 * treble)
-    ring(cv, cx, ty, R * 0.3, inten=0.5); disk(cv, cx, ty, tr, 0.6 + 0.4 * treble)
-    rings = st.setdefault("spk_r", [])
-    if st["beat"]: rings.append([bw * 0.55, 0.0])
-    inside = lambda x, y: x0 - 2 <= x <= x0 + bw + 2 and y0 - 2 <= y <= y0 + bh + 2
-    for r in rings:
-        r[1] += st["dt"]; r[0] += st["dt"] * cv.pw * 0.35
-        ring(cv, cx, cv.ph / 2, r[0], r[0] * 0.75, max(0.0, 0.9 - r[1] * 0.55), skip=inside)
-    st["spk_r"] = [r for r in rings if r[1] < 1.6]
     cv.blit(g, pal)
 
 _INF = {}
@@ -1511,10 +1385,8 @@ def mode_jellyfish(g, vals, peaks, pal, st):
 MODES = [("bars", mode_bars), ("mirror", mode_mirror), ("wave", mode_wave), ("radial", mode_radial),
          ("tunnel", mode_tunnel), ("ridges", mode_ridges), ("galaxy", mode_galaxy),
          ("fireworks", mode_fireworks), ("kaleido", mode_kaleido), ("helix", mode_helix), ("lissajous", mode_lissajous),
-         ("heart", mode_heart), ("butterfly", mode_butterfly), ("flower", mode_flower),
-         ("moon", mode_moon), ("saturn", mode_saturn), ("peacock", mode_peacock), ("lotus", mode_lotus),
-         ("speaker", mode_speaker), ("infinity", mode_infinity), ("ocean", mode_ocean),
-         ("jellyfish", mode_jellyfish)]
+         ("heart", mode_heart), ("butterfly", mode_butterfly), ("lotus", mode_lotus),
+         ("infinity", mode_infinity), ("ocean", mode_ocean), ("jellyfish", mode_jellyfish)]
 
 # ---------------------------------------------------------------- overlays
 class Stars:

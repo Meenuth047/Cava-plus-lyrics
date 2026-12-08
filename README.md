@@ -39,6 +39,28 @@ everything and adds:
   animated rainbow, and **song** (the playing song's colour from Spotify), plus a **theme auto-cycle** that changes theme on the beat. Auto changes
   crossfade smoothly; pressing `t` switches almost instantly.
 
+## Screenshots
+
+**Synced lyrics:** the sung line in big letters, filling with colour as it's sung, with
+hearts, music notes and winter snow in the background (bars mode, *song* theme)
+
+![Lyrics view](screenshots/lyrics.png)
+
+**Heart mode:** the spectrum around a big heart, with a small heart that beats on the kick
+drum, flower petals, and the karaoke strip (`l`) at the bottom
+
+![Heart mode](screenshots/heart-mode.png)
+
+**Karaoke strip** over the galaxy mode, with the one-line song ticker (`x`) at the top
+
+![Karaoke strip with galaxy mode](screenshots/karaoke-galaxy.png)
+
+**Radial mode** with monsoon rain and the *ocean* theme
+
+![Radial mode with rain](screenshots/radial-rain.png)
+
+<sub>The screenshots use made-up demo lyrics and a simulated song.</sub>
+
 Your normal `cava` and its config are not touched. cava-plus uses its own config in
 `~/.cache/cava-plus/` and keeps your settings in `~/.config/cava-plus/`.
 
